@@ -23,6 +23,7 @@ class TestCollector(unittest.TestCase):
                 "[21:05:16] ℹ️  [COMBO] Model openrouter/meta/muse-ember-1.1:free succeeded",
                 "[21:05:16] 🟢 📊 DONE 1800ms · TTFT 400ms · IN 100 · OUT 50",
                 '[21:05:17] ⚠️  [COMBO] Model nvidia/poolside/laguna-xs-2.1 failed, trying next {"status":503}',
+                '[21:05:17] ⚠️  [COMBO] Model oc/big-pickle failed, trying next {"status":429}',
                 "[21:05:17] ⚪ ✗ ERROR 429 · nvidia/poolside/laguna-xs-2.1 · 200ms",
                 "[21:05:18] ⚠️  [HEADROOM] skipped: request failed: ECONNREFUSED",
             ]

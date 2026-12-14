@@ -139,7 +139,13 @@ def parse_9router_logs(log_text: str, configured_models: list[str] | None = None
         if m_done:
             latencies.append(int(m_done.group(1)))
 
-    all_models = list(OrderedDict.fromkeys((configured_models or []) + list(ok_counts.keys()) + list(fail_counts.keys())))
+    # When the active combo model list is known, restrict telemetry to active combo models
+    # so removed/deprecated models from older log lines do not pollute the dashboard.
+    active_set = set(configured_models) if configured_models else None
+    if active_set is not None:
+        all_models = list(OrderedDict.fromkeys(configured_models))
+    else:
+        all_models = list(OrderedDict.fromkeys(list(ok_counts.keys()) + list(fail_counts.keys())))
     model_rows = []
     for model in all_models:
         ok = ok_counts.get(model, 0)
@@ -151,7 +157,7 @@ def parse_9router_logs(log_text: str, configured_models: list[str] | None = None
             {
                 "id": model,
                 "provider": provider,
-                "in_combo": model in (configured_models or []),
+                "in_combo": True if active_set is None else (model in active_set),
                 "succeeded": ok,
                 "failed": fail,
                 "total": total,
@@ -160,8 +166,8 @@ def parse_9router_logs(log_text: str, configured_models: list[str] | None = None
         )
     model_rows.sort(key=lambda r: (-r["succeeded"], -r["failed"], r["id"]))
 
-    total_ok = sum(ok_counts.values())
-    total_fail = sum(fail_counts.values())
+    total_ok = sum(r["succeeded"] for r in model_rows)
+    total_fail = sum(r["failed"] for r in model_rows)
     total_attempts = total_ok + total_fail
     avg_latency_ms = round(sum(latencies) / len(latencies)) if latencies else None
 
