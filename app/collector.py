@@ -854,12 +854,20 @@ class Collector:
         # Optional live health probe of Headroom compression service (never expose internal URL)
         if token_saver["headroom"]["enabled"] and headroom_url:
             try:
-                with urllib.request.urlopen(f"{headroom_url}/livez", timeout=3) as hr:
+                with urllib.request.urlopen(f"{headroom_url}/livez", timeout=6) as hr:
                     hd = json.loads(hr.read().decode(errors="replace"))
                     token_saver["headroom"]["healthy"] = (hd.get("status") == "healthy" or bool(hd.get("alive")))
                     token_saver["headroom"]["version"] = hd.get("version")
             except Exception:
-                token_saver["headroom"]["healthy"] = False
+                # Fallback: if /livez was briefly busy under heavy compression, check container state
+                try:
+                    c_res = subprocess.run(
+                        ["docker", "inspect", "--format", "{{.State.Status}}", "headroom"],
+                        capture_output=True, text=True, timeout=2,
+                    )
+                    token_saver["headroom"]["healthy"] = (c_res.returncode == 0 and c_res.stdout.strip() == "running")
+                except Exception:
+                    token_saver["headroom"]["healthy"] = False
 
         info["telemetry"] = parse_9router_logs(log_text, configured_models)
         token_saver["rtk"]["hits"] = info["telemetry"]["rtk_hits"]
