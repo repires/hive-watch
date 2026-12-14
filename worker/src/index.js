@@ -10,7 +10,7 @@ const SECURITY_HEADERS = {
   "X-Robots-Tag": "noindex, nofollow",
 };
 
-const MAX_INGEST_BYTES = 512 * 1024;
+const MAX_INGEST_BYTES = 2 * 1024 * 1024;
 
 function timingSafeEqualStr(a, b) {
   if (!a || !b) return false;
