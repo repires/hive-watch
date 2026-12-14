@@ -55,6 +55,8 @@ class Config:
     cf_access_allowed_emails: list[str] = field(default_factory=list)
     dashboard_basic_auth: str = ""
     dashboard_api_token: str = ""
+    push_url: str = ""
+    push_token: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -85,4 +87,6 @@ class Config:
             cf_access_allowed_emails=_env_list("CF_ACCESS_ALLOWED_EMAILS"),
             dashboard_basic_auth=os.environ.get("DASHBOARD_BASIC_AUTH", "").strip(),
             dashboard_api_token=os.environ.get("DASHBOARD_API_TOKEN", "").strip(),
+            push_url=os.environ.get("PUSH_URL", "").strip(),
+            push_token=os.environ.get("PUSH_TOKEN", "").strip(),
         )

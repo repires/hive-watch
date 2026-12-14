@@ -7,3 +7,5 @@ venv/
 *.sqlite
 *.db
 .DS_Store
+worker/wrangler.local.toml
+worker/.wrangler/

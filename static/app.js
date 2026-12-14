@@ -60,10 +60,15 @@
     $("collect-meta").textContent = `poll ${snap.poll_interval_seconds}s · ${snap.collect_ms}ms`;
 
     const gen = new Date(snap.generated_at);
-    $("updated-at").textContent = `Updated ${gen.toLocaleTimeString([], { hour12: false })}`;
+    const ageSec = Math.max(0, Math.floor((Date.now() - gen.getTime()) / 1000));
+    const staleThreshold = Math.max(90, (snap.poll_interval_seconds || 15) * 4);
+    const isStale = ageSec > staleThreshold;
+    $("updated-at").textContent = isStale
+      ? `Stale · last update ${formatAgo(snap.generated_at)}`
+      : `Updated ${gen.toLocaleTimeString([], { hour12: false })}`;
 
     const dot = $("global-dot");
-    dot.className = "brand-dot" + (!nr.healthy || s.error > 0 ? " degraded" : "");
+    dot.className = "brand-dot" + (isStale ? " down" : (!nr.healthy || s.error > 0 ? " degraded" : ""));
 
     $("kpi-relays").textContent = String(s.relays_total);
     setPill($("kpi-working"), `${s.working} working`, s.working > 0 ? "green" : "muted");

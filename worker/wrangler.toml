@@ -1,0 +1,25 @@
+name = "hive-watch"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "../static"
+binding = "ASSETS"
+run_worker_first = true
+
+[[durable_objects.bindings]]
+name = "SNAPSHOT_DO"
+class_name = "SnapshotStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SnapshotStore"]
+
+[vars]
+# Fail-closed by default: require Cloudflare Access headers for dashboard viewers
+REQUIRE_CF_ACCESS = "true"
+# Optional comma-separated email allowlist
+CF_ACCESS_ALLOWED_EMAILS = ""
+
+# Uncomment and customize to bind a custom domain in your Cloudflare account:
+# routes = [{ pattern = "hive.example.com", custom_domain = true }]

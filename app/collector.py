@@ -669,4 +669,24 @@ class Collector:
         with self._lock:
             self._snapshot = snapshot
             self._last_refresh = time.monotonic()
+        if self.config.push_url:
+            self._push_snapshot(snapshot)
         return snapshot
+
+    def _push_snapshot(self, snapshot: dict[str, Any]) -> None:
+        """Push sanitized snapshot outbound to a Cloudflare Worker ingest endpoint."""
+        try:
+            body = json.dumps(snapshot, separators=(",", ":")).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": "hive-watch-pusher/1.0",
+            }
+            if self.config.push_token:
+                headers["Authorization"] = f"Bearer {self.config.push_token}"
+            req = urllib.request.Request(self.config.push_url, data=body, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=8) as r:
+                r.read()
+        except Exception as exc:
+            import sys
+            sys.stdout.write(f"[hive-watch] push to {self.config.push_url} failed: {exc}\n")
+            sys.stdout.flush()

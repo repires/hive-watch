@@ -39,6 +39,23 @@ docker run -d --name hive-watch \
 
 See [`.env.example`](.env.example) for all configuration options.
 
+## Cloudflare Workers + Durable Object Mode (Recommended)
+
+Instead of opening an inbound Cloudflare Tunnel into your host, you can deploy the dashboard UI and API to **Cloudflare Workers** (`worker/`) and have the local `hive-watch` collector push sanitized JSON snapshots outbound every 15–20 seconds:
+
+- **Zero inbound network path** to your host or Docker socket.
+- **Free-tier friendly**: uses a SQLite-backed Durable Object (`SnapshotStore`), avoiding KV's 1,000 writes/day free limit.
+- **Offline resilience**: if your host reboots, the dashboard still loads from Cloudflare's edge and displays a stale-data indicator.
+- **Fail-closed**: `REQUIRE_CF_ACCESS=true` by default on the Worker; attach a Cloudflare Access policy to your custom domain.
+
+```bash
+cd worker
+npx wrangler deploy
+npx wrangler secret put INGEST_TOKEN
+```
+
+Then set `PUSH_URL=https://<your-domain>/api/ingest` and `PUSH_TOKEN=<INGEST_TOKEN>` on the host `hive-watch` container.
+
 ## Running Tests
 
 ```bash
