@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import sqlite3
+import time
 import unittest
 from unittest.mock import patch
 
@@ -41,6 +42,23 @@ class TestCollector(unittest.TestCase):
             Collector(Config())._discover_docker_relays(),
             [("hive-omp-relay-1", "running"), ("hive-omp-relay-3", "exited"), ("hive-omp-relay-4", "restarting")],
         )
+
+    def test_start_does_not_block_on_first_refresh(self) -> None:
+        collector = Collector(Config())
+
+        def slow_refresh(force_prs: bool = False) -> dict:
+            time.sleep(3)
+            return {}
+
+        with patch.object(Collector, "refresh_now", side_effect=slow_refresh):
+            t0 = time.monotonic()
+            collector.start()
+            elapsed = time.monotonic() - t0
+            try:
+                self.assertLess(elapsed, 1.5)
+                self.assertTrue(collector._thread is not None and collector._thread.is_alive())
+            finally:
+                collector.stop()
 
     def test_natural_key_orders_relays_numerically(self) -> None:
         names = ["hive-omp-relay-10", "hive-omp-relay-2", "hive-omp-relay-1", "hive-omp-relay-20"]

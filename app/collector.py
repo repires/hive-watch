@@ -822,8 +822,16 @@ class Collector:
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
-        self.refresh_now(force_prs=True)
-        self._thread = threading.Thread(target=self._loop, name="hive-watch-poller", daemon=True)
+        # Refresh in the poller thread: a synchronous first refresh (~7s)
+        # blocks /api/health past the container healthcheck start period.
+        def _initial_then_loop() -> None:
+            try:
+                self.refresh_now(force_prs=True)
+            except Exception:
+                pass
+            self._loop()
+
+        self._thread = threading.Thread(target=_initial_then_loop, name="hive-watch-poller", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
