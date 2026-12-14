@@ -784,9 +784,9 @@ class Collector:
         # Optional live health probe of Headroom compression service (never expose internal URL)
         if token_saver["headroom"]["enabled"] and headroom_url:
             try:
-                with urllib.request.urlopen(f"{headroom_url}/health", timeout=2) as hr:
+                with urllib.request.urlopen(f"{headroom_url}/livez", timeout=3) as hr:
                     hd = json.loads(hr.read().decode(errors="replace"))
-                    token_saver["headroom"]["healthy"] = (hd.get("status") == "healthy")
+                    token_saver["headroom"]["healthy"] = (hd.get("status") == "healthy" or bool(hd.get("alive")))
                     token_saver["headroom"]["version"] = hd.get("version")
             except Exception:
                 token_saver["headroom"]["healthy"] = False
