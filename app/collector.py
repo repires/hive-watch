@@ -1011,9 +1011,9 @@ class Collector:
             mrow["prs_total"] = model_prs_total.get(mid, 0)
             mrow["active_relays"] = active_model_counts.get(mid, 0)
 
-        all_recent_tasks = runs[:120]
-        successes = [r for r in runs if r["outcome"] == "success"][:50]
-        failures = [r for r in runs if r["outcome"] == "failure"][:50]
+        all_recent_tasks = runs[:500]
+        successes = [r for r in runs if r["outcome"] == "success"][:20]
+        failures = [r for r in runs if r["outcome"] == "failure"][:20]
         work_done = compute_work_done(runs, prs, ninerouter.get("llm_windows"))
 
         snapshot = {
@@ -1039,6 +1039,7 @@ class Collector:
             "hives": hives,
             "tasks": {
                 "all": all_recent_tasks,
+                "total_count": len(runs),
                 "successes": successes,
                 "failures": failures,
             },

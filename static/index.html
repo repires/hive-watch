@@ -251,7 +251,12 @@
           <h2 id="h-detailed-tasks">Detailed Tasks</h2>
           <span class="count-badge" id="detailed-tasks-badge">0</span>
         </div>
-        <div class="filter-bar" role="group" aria-label="Filter detailed tasks by outcome">
+        <div class="filter-bar" role="group" aria-label="Filter detailed tasks by timeframe and outcome">
+          <button type="button" class="chip active" data-window="24h" aria-pressed="true">24h</button>
+          <button type="button" class="chip" data-window="7d" aria-pressed="false">7d</button>
+          <button type="button" class="chip" data-window="30d" aria-pressed="false">30d</button>
+          <button type="button" class="chip" data-window="all" aria-pressed="false">All</button>
+          <span class="meta-text" aria-hidden="true">|</span>
           <button type="button" class="chip active" data-task-filter="all" aria-pressed="true">All</button>
           <button type="button" class="chip" data-task-filter="success" aria-pressed="false">Success</button>
           <button type="button" class="chip" data-task-filter="failure" aria-pressed="false">Failure</button>
