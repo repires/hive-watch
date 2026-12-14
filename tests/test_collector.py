@@ -182,6 +182,10 @@ class TestCollector(unittest.TestCase):
         self.assertEqual(wd["30d"]["tasks_total"], 3)
         self.assertEqual(wd["all"]["tasks_total"], 4)
         self.assertEqual(wd["all"]["prs_total"], 3)
+        self.assertEqual(wd["today"]["tasks_total"], 1)
+        self.assertEqual(wd["today"]["prs_total"], 1)
+        self.assertEqual(wd["60d"]["tasks_total"], 3)
+        self.assertEqual(wd["60d"]["prs_total"], 3)
 
     def test_attribute_task_models_exact_and_window(self) -> None:
         t0 = dt.datetime(2026, 12, 14, 2, 0, 0, tzinfo=dt.timezone.utc).timestamp()

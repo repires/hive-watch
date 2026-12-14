@@ -7,7 +7,6 @@
     paused: false,
     tab: "overview",
     window: "24h",
-    usageWin: "today",
     relayFilter: "all",
     relaySearch: "",
     prFilter: "all",
@@ -80,9 +79,11 @@
   }
 
   const WINDOW_MS = {
+    "today": null,
     "24h": 24 * 3600 * 1000,
     "7d": 7 * 24 * 3600 * 1000,
     "30d": 30 * 24 * 3600 * 1000,
+    "60d": 60 * 24 * 3600 * 1000,
     "all": null,
   };
 
@@ -95,11 +96,16 @@
   }
 
   function inSelectedWindow(iso) {
+    if (!iso) return state.window === "all";
+    const t = Date.parse(iso);
+    if (Number.isNaN(t)) return false;
+    if (state.window === "today") {
+      const d = new Date();
+      return t >= Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    }
     const ms = WINDOW_MS[state.window];
     if (!ms) return true;
-    if (!iso) return false;
-    const t = Date.parse(iso);
-    return !Number.isNaN(t) && (Date.now() - t) <= ms;
+    return (Date.now() - t) <= ms;
   }
 
   const $ = (id) => document.getElementById(id);
@@ -226,7 +232,7 @@
       : `${s.hives_total - s.hives_healthy} hive(s) with partial link`;
 
     const wd = (snap.work_done && snap.work_done[state.window]) || null;
-    const winLabel = state.window === "all" ? "All Time" : state.window;
+    const winLabel = state.window === "all" ? "All Time" : state.window === "today" ? "Today" : state.window;
     const prsLabel = $("kpi-prs-label");
     if (prsLabel.firstChild) prsLabel.firstChild.nodeValue = `Work Done (${winLabel}) `;
     else prsLabel.textContent = `Work Done (${winLabel})`;
@@ -253,7 +259,8 @@
 
   function renderUsageStrip(snap) {
     const wins = (snap.ninerouter && snap.ninerouter.llm_windows) || {};
-    const u = wins[state.usageWin] || wins["24h"] || null;
+    const winKey = state.window;
+    const u = wins[winKey] || wins["24h"] || null;
     if (!u) return;
     const fmtInt = (v) => Number(v || 0).toLocaleString("en-US");
     $("u-requests").textContent = fmtInt(u.requests);
@@ -262,12 +269,12 @@
     $("u-output").textContent = fmtInt(u.output_tokens ?? 0);
     $("u-cost").textContent = `~$${Number(u.est_cost || 0).toFixed(2)}`;
     const WIN_MINS = { "24h": 1440, "7d": 10080, "30d": 43200, "60d": 86400 };
-    let mins = WIN_MINS[state.usageWin] || null;
-    if (state.usageWin === "today") {
+    let mins = WIN_MINS[winKey] || null;
+    if (winKey === "today") {
       const now = new Date();
       mins = Math.max(1, (now - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 60000);
     }
-    const winName = state.usageWin === "today" ? "elapsed today" : state.usageWin;
+    const winName = winKey === "today" ? "elapsed today" : winKey;
     $("u-req-note").textContent = mins ? `${formatCompact(Math.round((u.requests || 0) / mins))} rpm avg over ${winName}` : "";
     $("u-in-note").textContent = mins ? `${formatCompact(Math.round((u.input_tokens ?? u.tokens ?? 0) / mins))} tpm avg (input) over ${winName}` : "";
     const bar = $("token-mix-bar");
@@ -279,7 +286,7 @@
     const legend = $("token-mix-legend");
     if (total > 0) {
       bar.setAttribute("role", "img");
-      bar.setAttribute("aria-label", `Token mix (${state.usageWin}): input ${fmtInt(inp)} tokens (cached ${fmtInt(cached)}, ${((cached / Math.max(1, inp)) * 100).toFixed(0)}% of input), output ${fmtInt(outp)}; total ${fmtInt(total)}.`);
+      bar.setAttribute("aria-label", `Token mix (${winKey}): input ${fmtInt(inp)} tokens (cached ${fmtInt(cached)}, ${((cached / Math.max(1, inp)) * 100).toFixed(0)}% of input), output ${fmtInt(outp)}; total ${fmtInt(total)}.`);
       const segs = [
         { v: cached, c: "var(--sky)", label: "Cached" },
         { v: inp - cached, c: "var(--violet)", label: "Input (uncached)" },
@@ -388,9 +395,11 @@
       return;
     }
     const order = [
+      { key: "today", label: "Today" },
       { key: "24h", label: "Last 24h" },
       { key: "7d", label: "Last 7d" },
       { key: "30d", label: "Last 30d" },
+      { key: "60d", label: "Last 60d" },
       { key: "all", label: "All Time" },
     ];
     for (const item of order) {
@@ -869,11 +878,45 @@
     return node;
   }
 
+  function renderCurrentWorking(snap) {
+    const box = $("current-working-list");
+    box.replaceChildren();
+    const working = (snap.relays || []).filter((r) => r.state === "working" && r.task);
+    working.sort((a, b) => {
+      const ta = Date.parse(a.task.started_at || "") || 0;
+      const tb = Date.parse(b.task.started_at || "") || 0;
+      return ta - tb || a.name.localeCompare(b.name);
+    });
+    $("current-count-badge").textContent = String(working.length);
+    if (!working.length) {
+      box.appendChild(el("p", { class: "empty-cell" }, "No relays are working right now — all are waiting or idle."));
+      return;
+    }
+    for (const r of working) {
+      const t = r.task;
+      const refText = `${t.repo || "task"}${t.issue ? `#${t.issue}` : ""}`;
+      const refNode = t.url
+        ? el("a", { href: t.url, "data-fkey": `current-task:${t.url}`, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, refText, el("span", { class: "visually-hidden" }, "(opens in new tab)"))
+        : el("span", { class: "mono", style: "font-size:12px" }, refText);
+      const elapsed = t.started_at && !Number.isNaN(Date.parse(t.started_at))
+        ? el("span", { class: "meta-text" }, "for ", el("time", { datetime: t.started_at, title: t.started_at }, formatDuration(Math.max(0, Math.floor((Date.now() - Date.parse(t.started_at)) / 1000)))))
+        : null;
+      box.appendChild(el("div", { class: "simple-item" },
+        el("span", { class: "pill pill-green" }, "working"),
+        refNode,
+        t.primary_model ? formatModelBadge(t.primary_model, t.models, t.model_attribution, t.model_scope) : null,
+        el("button", { type: "button", class: "relay-name-btn mono", "data-fkey": `current-relay:${r.name}`, "aria-label": `Relay details for ${r.name}`, onclick: (e) => { e.stopPropagation(); openRelayDialog(r); } }, r.name),
+        el("span", { class: "meta-text mono", title: "Hives connected" }, `${r.hives_ready}/${r.hives_total} hives`),
+        r.subagents ? el("span", { class: "pill pill-sky" }, `${r.subagents} subagent${r.subagents === 1 ? "" : "s"}`) : null,
+        elapsed));
+    }
+  }
+
   function renderSpark(snap) {
     const wrap = $("spark-wrap");
     wrap.replaceChildren();
     const all = ((snap.tasks || {}).all || []).filter((t) => t.ended_at && inSelectedWindow(t.ended_at));
-    const hourly = state.window === "24h";
+    const hourly = state.window === "24h" || state.window === "today";
     const bucketMs = hourly ? 3600e3 : 86400e3;
     const nBuckets = hourly ? 24 : state.window === "7d" ? 7 : 30;
     const now = Date.now();
@@ -1282,7 +1325,8 @@
     memo("spark", [snap.tasks, state.window], () => renderSpark(snap));
     memo("recentFailures", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentFailures(snap));
     memo("recentSuccesses", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentSuccesses(snap));
-    memo("usage", [snap.ninerouter && snap.ninerouter.llm_windows, state.usageWin], () => renderUsageStrip(snap));
+    memo("currentWorking", [snap.relays, snap.generated_at], () => renderCurrentWorking(snap));
+    memo("usage", [snap.ninerouter && snap.ninerouter.llm_windows, state.window], () => renderUsageStrip(snap));
     memo("sources", [snap.sources], () => renderSources(snap));
     memo("usageChart", [snap.ninerouter && snap.ninerouter.timeseries, state.chartMetric, state.chartGran], () => renderUsageChart(snap));
     memo("workdone", [snap.work_done, state.window], () => renderWorkDone(snap));
@@ -1478,18 +1522,6 @@
     btn.addEventListener("click", () => setTaskFilter(btn.dataset.taskFilter));
   });
 
-  document.querySelectorAll("[data-usage-win]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.usageWin = btn.dataset.usageWin;
-      document.querySelectorAll("[data-usage-win]").forEach((b) => {
-        const active = b === btn;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-pressed", String(active));
-      });
-      renderAll();
-    });
-  });
-
   document.querySelectorAll("[data-window]").forEach((btn) => {
     btn.addEventListener("click", () => setWindow(btn.dataset.window));
   });
@@ -1535,6 +1567,7 @@
     setTab("work");
     setTaskFilter("all");
   });
+  $("view-fleet-btn").addEventListener("click", () => setTab("fleet"));
 
   $("palette-btn").addEventListener("click", openPalette);
   $("palette-close").addEventListener("click", () => $("palette-dialog").close());
@@ -1604,6 +1637,37 @@
     });
   });
   startPollProgress();
+
+  // Theme: auto (system) -> dark -> light, persisted. CSS handles pre-JS via
+  // the prefers-color-scheme block; data-theme makes the choice explicit.
+  const THEME_KEY = "hive-watch-theme";
+  let themePref = "auto";
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (["auto", "dark", "light"].includes(saved)) themePref = saved;
+  } catch { /* storage unavailable */ }
+  function applyTheme(pref) {
+    const root = document.documentElement;
+    if (pref === "auto") delete root.dataset.theme;
+    else root.dataset.theme = pref;
+    const resolved = pref === "auto"
+      ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
+      : pref;
+    root.style.colorScheme = resolved;
+    const btn = $("theme-btn");
+    const label = { auto: "Theme: Auto", dark: "Theme: Dark", light: "Theme: Light" }[pref];
+    btn.textContent = label;
+    btn.setAttribute("aria-label", `${label}. Click to switch theme.`);
+  }
+  applyTheme(themePref);
+  $("theme-btn").addEventListener("click", () => {
+    themePref = themePref === "auto" ? "dark" : themePref === "dark" ? "light" : "auto";
+    try { localStorage.setItem(THEME_KEY, themePref); } catch { /* storage unavailable */ }
+    applyTheme(themePref);
+  });
+  window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
+    if (themePref === "auto") applyTheme("auto");
+  });
 
   const hashParams = new URLSearchParams(location.hash.slice(1));
   if (hashParams.get("window") && hashParams.get("window") in WINDOW_MS) setWindow(hashParams.get("window"));

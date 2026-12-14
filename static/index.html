@@ -20,13 +20,16 @@
       <span class="pill pill-muted mono" id="collect-meta">Connecting…</span>
     </div>
     <div class="topbar-right">
-      <div class="filter-bar" role="group" aria-label="Task time window (applies to KPIs, Work, PRs)">
+      <div class="filter-bar" role="group" aria-label="Time window for everything on this dashboard">
+        <button type="button" class="chip" data-window="today" aria-pressed="false">Today</button>
         <button type="button" class="chip active" data-window="24h" aria-pressed="true">24h</button>
         <button type="button" class="chip" data-window="7d" aria-pressed="false">7d</button>
         <button type="button" class="chip" data-window="30d" aria-pressed="false">30d</button>
+        <button type="button" class="chip" data-window="60d" aria-pressed="false">60d</button>
         <button type="button" class="chip" data-window="all" aria-pressed="false">All</button>
       </div>
       <span class="meta-text" id="updated-at">Updated —</span>
+      <button type="button" class="btn btn-secondary" id="theme-btn" aria-label="Theme: Auto. Click to switch theme.">Theme: Auto</button>
       <button type="button" class="btn btn-secondary" id="palette-btn">Search <span class="meta-text">Ctrl+K /</span></button>
       <button type="button" class="btn btn-secondary" id="pause-btn" aria-pressed="false">Pause</button>
       <button type="button" class="btn btn-primary" id="refresh-btn">Refresh</button>
@@ -100,6 +103,19 @@
           <p class="empty-cell">Loading…</p>
         </div>
         <div id="sources-row" class="nr-meta-row" role="group" aria-label="Collector source health"></div>
+      </section>
+
+      <section class="card" aria-labelledby="h-current">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 id="h-current">Currently Working</h2>
+            <span class="count-badge" id="current-count-badge">—</span>
+          </div>
+          <button type="button" class="btn btn-secondary" id="view-fleet-btn">Fleet view</button>
+        </div>
+        <div id="current-working-list" class="simple-list">
+          <p class="empty-cell">Loading…</p>
+        </div>
       </section>
 
         <section class="card" aria-labelledby="h-throughput">
@@ -319,14 +335,6 @@
       <section class="usage-strip-section" aria-labelledby="h-usage-overview">
         <div class="usage-strip-header">
           <h2 id="h-usage-overview">9Router Usage Overview (from usage database)</h2>
-          <div class="pill-segment" role="group" aria-label="Select 9Router usage time window">
-            <button type="button" class="seg-btn active" data-usage-win="today" aria-pressed="true">Today</button>
-            <button type="button" class="seg-btn" data-usage-win="24h" aria-pressed="false">24h</button>
-            <button type="button" class="seg-btn" data-usage-win="7d" aria-pressed="false">7D</button>
-            <button type="button" class="seg-btn" data-usage-win="30d" aria-pressed="false">30D</button>
-            <button type="button" class="seg-btn" data-usage-win="60d" aria-pressed="false">60D</button>
-            <button type="button" class="seg-btn" data-usage-win="all" aria-pressed="false">All</button>
-          </div>
         </div>
         <div class="usage-grid">
           <article class="usage-tile">

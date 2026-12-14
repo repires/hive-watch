@@ -595,12 +595,14 @@ def compute_work_done(
     llm_windows: dict[str, dict[str, int]] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Compute work-done rollups for 24h, 7d, 30d, and all-time windows."""
+    """Compute work-done rollups for today, 24h, 7d, 30d, 60d, and all-time windows."""
     now = now or dt.datetime.now(dt.timezone.utc)
     cutoffs: dict[str, dt.datetime | None] = {
+        "today": now.replace(hour=0, minute=0, second=0, microsecond=0),
         "24h": now - dt.timedelta(hours=24),
         "7d": now - dt.timedelta(days=7),
         "30d": now - dt.timedelta(days=30),
+        "60d": now - dt.timedelta(days=60),
         "all": None,
     }
     llm_windows = llm_windows or {}
