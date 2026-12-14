@@ -19,6 +19,7 @@ from app.collector import (
     parse_9router_logs,
     query_llm_windows,
     query_model_usage,
+    query_usage_timeseries,
     resolve_task_github_status,
 )
 from app.config import Config
@@ -364,6 +365,7 @@ class TestUsageIndexAndSnapshotShape(unittest.TestCase):
         ):
             snap = collector.refresh_now(force_prs=True)
 
+        self.assertEqual(set(snap["sources"]), {"docker_relays", "hive_registry", "github_prs", "ninerouter_db", "ninerouter_gateway"})
         self.assertNotIn("groups", snap["prs"])
         self.assertNotIn("successes", snap["tasks"])
         self.assertNotIn("failures", snap["tasks"])
@@ -377,6 +379,32 @@ class TestUsageIndexAndSnapshotShape(unittest.TestCase):
         self.assertEqual(models["prov/model-a"]["tasks_ok"], 1)
         self.assertEqual(models["prov/model-b"]["tasks_ok"], 0)
         self.assertEqual(models["prov/model-b"]["tasks_fail"], 0)
+
+
+class TestUsageTimeseries(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 14, 12, 30, 0, tzinfo=dt.timezone.utc)
+
+    def test_query_usage_timeseries(self) -> None:
+        con = _usage_con(
+            [
+                ("2026-12-14T11:15:00.000Z", "nvidia", "m/a", 100, 50, 1.0, "{}"),
+                ("2026-12-14T11:45:00.000Z", "nvidia", "m/a", 10, 5, 0.5, "{}"),
+                ("2026-12-14T10:05:00.000Z", "nvidia", "m/a", 20, 5, 0.2, "{}"),
+                ("2026-12-12T23:59:00.000Z", "nvidia", "m/a", 7, 3, 0.1, "{}"),
+                ("2026-10-01T00:00:00.000Z", "nvidia", "m/a", 999, 999, 9.0, "{}"),
+            ]
+        )
+        ts = query_usage_timeseries(con, self.NOW)
+        hourly = {b["t"]: b for b in ts["hourly"]}
+        self.assertEqual(hourly["2026-12-14T11:00:00.000Z"], {"t": "2026-12-14T11:00:00.000Z", "requests": 2, "tokens": 165, "est_cost": 1.5})
+        self.assertEqual(hourly["2026-12-14T10:00:00.000Z"]["requests"], 1)
+        self.assertEqual(len(ts["hourly"]), 48)
+        self.assertEqual(ts["hourly"][-1]["t"], "2026-12-14T12:00:00.000Z")
+        daily = {b["t"]: b for b in ts["daily"]}
+        self.assertEqual(daily["2026-12-14"]["requests"], 3)
+        self.assertEqual(daily["2026-12-12"]["tokens"], 10)
+        self.assertNotIn("2026-10-01", daily)
+        self.assertEqual(len(ts["daily"]), 60)
 
 
 if __name__ == "__main__":

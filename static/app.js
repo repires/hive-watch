@@ -20,6 +20,15 @@
     seenTaskKeys: null,
     newTaskKeys: new Set(),
     timerId: null,
+    chartMetric: "requests",
+    chartGran: "hourly",
+    modelSearch: "",
+    modelSort: { key: "req24", dir: -1 },
+    paletteQuery: "",
+    paletteIndex: 0,
+    lastFetchAt: 0,
+    pollIntervalMs: 15000,
+    pollProgressTimer: null,
   };
 
   // Port of the former server-side classify_prs(); order matters:
@@ -163,7 +172,14 @@
     const todayWin = (nr.llm_windows || {}).today || null;
     if (todayWin) {
       setPill($("kpi-9r-rate"), `${formatCompact(todayWin.requests)} today`, "sky");
-      $("kpi-9r-sub").textContent = `${nr.combo_name} (${nr.combo_model_count || 0} models) · ${Number(todayWin.requests || 0).toLocaleString("en-US")} req today · ~$${Number(todayWin.est_cost || 0).toFixed(2)}`;
+      let deltaTxt = "";
+      const hourly = ((nr.timeseries || {}).hourly || []);
+      if (hourly.length >= 48) {
+        const prev = hourly.slice(0, 24).reduce((a, b) => a + (b.requests || 0), 0);
+        const curr = hourly.slice(24).reduce((a, b) => a + (b.requests || 0), 0);
+        if (prev > 0) deltaTxt = ` · ${curr >= prev ? "+" : ""}${Math.round(((curr - prev) / prev) * 100)}% vs prev 24h`;
+      }
+      $("kpi-9r-sub").textContent = `${nr.combo_name} (${nr.combo_model_count || 0} models) · ${Number(todayWin.requests || 0).toLocaleString("en-US")} req today · ~$${Number(todayWin.est_cost || 0).toFixed(2)}${deltaTxt}`;
     } else {
       setPill($("kpi-9r-rate"), nr.latency_ms !== null ? `${nr.latency_ms}ms` : nr.status, nr.healthy ? "sky" : "red");
       $("kpi-9r-sub").textContent = `${nr.combo_name} (${nr.combo_model_count || 0} models)`;
@@ -212,6 +228,96 @@
     $("u-cached").textContent = fmtInt(u.cached_tokens ?? 0);
     $("u-output").textContent = fmtInt(u.output_tokens ?? 0);
     $("u-cost").textContent = `~$${Number(u.est_cost || 0).toFixed(2)}`;
+    const WIN_MINS = { "24h": 1440, "7d": 10080, "30d": 43200, "60d": 86400 };
+    let mins = WIN_MINS[state.usageWin] || null;
+    if (state.usageWin === "today") {
+      const now = new Date();
+      mins = Math.max(1, (now - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 60000);
+    }
+    $("u-req-note").textContent = mins ? `${formatCompact(Math.round((u.requests || 0) / mins))} rpm avg` : "";
+    $("u-in-note").textContent = mins ? `${formatCompact(Math.round((u.input_tokens ?? u.tokens ?? 0) / mins))} tpm avg (input)` : "";
+    const bar = $("token-mix-bar");
+    bar.replaceChildren();
+    const inp = Number(u.input_tokens ?? u.tokens ?? 0);
+    const cached = Math.min(inp, Number(u.cached_tokens ?? 0));
+    const outp = Number(u.output_tokens ?? 0);
+    const total = inp + outp;
+    if (total > 0) {
+      const segs = [
+        { v: cached, c: "#60a5fa", label: "Cached" },
+        { v: inp - cached, c: "#f97316", label: "Input (uncached)" },
+        { v: outp, c: "#3fb950", label: "Output" },
+      ].filter((s) => s.v > 0);
+      for (const s of segs) {
+        bar.appendChild(el("div", { style: `width:${((s.v / total) * 100).toFixed(1)}%;background:${s.c}`, title: `${s.label}: ${fmtInt(s.v)} (${((s.v / total) * 100).toFixed(1)}%)` }));
+      }
+      $("token-mix-legend").textContent = segs.map((s) => `${s.label} ${((s.v / total) * 100).toFixed(0)}%`).join(" · ") + " — parts reconcile to total input + output tokens";
+    } else {
+      $("token-mix-legend").textContent = "No token data in selected window.";
+    }
+  }
+
+  function renderSources(snap) {
+    const row = $("sources-row");
+    if (!row || !snap.sources) return;
+    row.replaceChildren();
+    const labels = { docker_relays: "Relays (Docker)", hive_registry: "Hive registry", github_prs: "GitHub PRs", ninerouter_db: "9Router DB", ninerouter_gateway: "Gateway" };
+    for (const [key, label] of Object.entries(labels)) {
+      const st = (snap.sources || {})[key] || "unknown";
+      const tone = st === "ok" ? "green" : st === "skipped" ? "muted" : st === "error" || st === "down" ? "red" : "amber";
+      row.appendChild(el("span", { class: `pill pill-${tone} mono`, title: `${label}: ${st}` }, `${label}: ${st}`));
+    }
+  }
+
+  function renderUsageChart(snap) {
+    const wrap = $("usage-chart");
+    wrap.replaceChildren();
+    const ts = (snap.ninerouter || {}).timeseries || {};
+    const buckets = state.chartGran === "hourly" ? (ts.hourly || []) : (ts.daily || []);
+    const metric = state.chartMetric;
+    const labelOf = metric === "requests" ? "Requests" : metric === "tokens" ? "Tokens" : "Est. cost";
+    const fmt = metric === "est_cost" ? (v) => `$${Number(v || 0).toFixed(2)}` : (v) => formatCompact(Math.round(v || 0));
+    if (!buckets.length) {
+      $("chart-headline").textContent = "";
+      setPill($("chart-delta"), "no data", "muted");
+      wrap.appendChild(el("p", { class: "empty-cell" }, "No usage time-series (9Router DB unavailable)"));
+      return;
+    }
+    const half = Math.floor(buckets.length / 2);
+    const prevSum = buckets.slice(0, half).reduce((a, b) => a + (Number(b[metric]) || 0), 0);
+    const currSum = buckets.slice(half).reduce((a, b) => a + (Number(b[metric]) || 0), 0);
+    const total = prevSum + currSum;
+    $("chart-headline").textContent = `${labelOf} total ${metric === "est_cost" ? fmt(total) : fmt(total)} · ${state.chartGran === "hourly" ? "last 48h" : "last 60d"}`;
+    if (prevSum > 0) {
+      const pct = Math.round(((currSum - prevSum) / prevSum) * 100);
+      setPill($("chart-delta"), `${pct >= 0 ? "+" : ""}${pct}% vs prev ${state.chartGran === "hourly" ? "24h" : "30d"}`, pct >= 0 ? "green" : "amber");
+    } else {
+      setPill($("chart-delta"), "no prev period", "muted");
+    }
+    const W = 880;
+    const H = 180;
+    const base = 158;
+    const maxV = Math.max(1, ...buckets.map((b) => Number(b[metric]) || 0));
+    const barW = W / buckets.length;
+    const color = metric === "requests" ? "#58a6ff" : metric === "tokens" ? "#bc8cff" : "#f0b429";
+    const summary = `${labelOf} chart, ${state.chartGran} buckets: total ${fmt(total)}`;
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", class: "usage-chart-svg" });
+    svg.appendChild(svgEl("line", { x1: 0, y1: base, x2: W, y2: base, stroke: "#334563", "stroke-width": 1 }));
+    buckets.forEach((b, i) => {
+      const v = Number(b[metric]) || 0;
+      if (!v) return;
+      const h = (v / maxV) * 140;
+      const r = svgEl("rect", { x: (i * barW + 1).toFixed(1), y: (base - h).toFixed(1), width: Math.max(1, barW - 2).toFixed(1), height: h.toFixed(1), fill: color });
+      r.appendChild(svgEl("title", {}, `${b.t}: ${fmt(v)}`));
+      svg.appendChild(r);
+    });
+    const svgWrap = el("div", { role: "img", "aria-label": summary, "aria-describedby": "chart-data" });
+    svgWrap.appendChild(svg);
+    wrap.appendChild(svgWrap);
+    wrap.appendChild(el("table", { id: "chart-data", class: "visually-hidden" },
+      el("caption", {}, summary),
+      el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Bucket"), el("th", { scope: "col" }, labelOf))),
+      el("tbody", {}, ...buckets.map((b) => el("tr", {}, el("td", {}, b.t), el("td", {}, fmt(b[metric] || 0)))))));
   }
 
   function renderWorkDone(snap) {
@@ -361,12 +467,21 @@
     const tally = new Map((tel.models || []).map((m) => [m.id, m]));
     // Primary source: 9Router usageHistory (24h). Fallback: log-window counts
     // when no DB is mounted (labelled via the window meta below).
-    const rows = usage.length
+    let rows = usage.length
       ? usage.map((u) => ({ id: u.id, provider: u.provider, req24: u.requests_24h, req1h: u.requests_1h, tokens: u.tokens_24h, cost: u.est_cost_24h }))
       : (tel.models || []).map((m) => ({ id: m.id, provider: m.provider, req24: m.succeeded, req1h: m.succeeded, tokens: null, cost: null }));
     $("nr-window-meta").textContent = usage.length ? "Logged requests, last 24h" : `Log window: ${nr.log_window || "1h"} (no DB usage)`;
+    const mq = state.modelSearch.trim().toLowerCase();
+    if (mq) rows = rows.filter((m) => `${m.id} ${m.provider}`.toLowerCase().includes(mq));
+    const totalReq24 = rows.reduce((a, m) => a + (Number(m.req24) || 0), 0);
+    const sk = state.modelSort.key;
+    rows.sort((a, b) => {
+      const av = sk === "tokens" ? (a.tokens || 0) : sk === "cost" ? (a.cost || 0) : (a.req24 || 0);
+      const bv = sk === "tokens" ? (b.tokens || 0) : sk === "cost" ? (b.cost || 0) : (b.req24 || 0);
+      return state.modelSort.dir * (av - bv) || String(a.id).localeCompare(String(b.id));
+    });
     if (!rows.length) {
-      tbody.appendChild(el("tr", {}, el("td", { colspan: 8, class: "empty-cell" }, "No model usage yet")));
+      tbody.appendChild(el("tr", {}, el("td", { colspan: 9, class: "empty-cell" }, mq ? "No models match search" : "No model usage yet")));
       return;
     }
 
@@ -396,6 +511,11 @@
           el("td", { class: "num mono col-optional" }, formatCompact(m.req1h)),
           el("td", { class: "num mono col-optional" }, m.tokens === null ? "—" : formatCompact(m.tokens)),
           el("td", { class: "num mono col-optional" }, m.cost === null ? "—" : `$${Number(m.cost).toFixed(2)}`),
+          el("td", { class: "num mono col-optional" },
+            el("div", { style: "display:flex;align-items:center;gap:6px;justify-content:flex-end" },
+              el("div", { class: "share-bar", "aria-hidden": "true" },
+                el("div", { class: "share-fill", style: `width:${totalReq24 > 0 ? Math.max(2, ((m.req24 || 0) / totalReq24) * 100).toFixed(1) : 0}%` })),
+              el("span", {}, totalReq24 > 0 ? `${(((m.req24 || 0) / totalReq24) * 100).toFixed(1)}%` : "—"))),
           el("td", {}, tasksCell),
           el("td", { class: "num mono" }, t.prs_total ? String(t.prs_total) : "—")
         )
@@ -476,6 +596,17 @@
     });
 
     $("relay-count-badge").textContent = `${list.length}/${snap.relays.length}`;
+    const allRelays = snap.relays || [];
+    const counts = {
+      all: allRelays.length,
+      working: allRelays.filter((r) => r.state === "working").length,
+      waiting: allRelays.filter((r) => r.state === "waiting").length,
+      error: allRelays.filter((r) => r.state === "error").length,
+    };
+    const pillLabels = { all: "All", working: "Working", waiting: "Waiting", error: "Error" };
+    document.querySelectorAll("[data-relay-filter]").forEach((b) => {
+      b.textContent = `${pillLabels[b.dataset.relayFilter]} (${counts[b.dataset.relayFilter] ?? 0})`;
+    });
     const tbody = $("relays-body");
     tbody.replaceChildren();
     if (!list.length) {
@@ -1060,8 +1191,10 @@
     memo("recentFailures", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentFailures(snap));
     memo("recentSuccesses", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentSuccesses(snap));
     memo("usage", [snap.ninerouter && snap.ninerouter.llm_windows, state.usageWin], () => renderUsageStrip(snap));
+    memo("sources", [snap.sources], () => renderSources(snap));
+    memo("usageChart", [snap.ninerouter && snap.ninerouter.timeseries, state.chartMetric, state.chartGran], () => renderUsageChart(snap));
     memo("workdone", [snap.work_done, state.window], () => renderWorkDone(snap));
-    memo("models", [snap.ninerouter], () => render9Router(snap));
+    memo("models", [snap.ninerouter, state.modelSearch, state.modelSort], () => render9Router(snap));
     memo("relays", [snap.relays, state.relayFilter, state.relaySearch], () => renderRelays(snap));
     memo("prs", [snap.prs, state.prFilter, state.window], () => renderPRs(snap));
     memo("hives", [snap.hives], () => renderHives(snap));
@@ -1070,6 +1203,73 @@
       const restored = document.querySelector(`[data-fkey="${CSS.escape(activeKey)}"]`);
       if (restored) restored.focus();
     }
+  }
+
+  function paletteItems() {
+    const snap = state.snapshot;
+    const items = [];
+    const tabs = [["overview", "Overview"], ["fleet", "Fleet — relays & hives"], ["work", "Work — tasks & rollups"], ["prs", "PRs Progress"], ["models", "Models & Cost — 9Router usage"]];
+    for (const [id, label] of tabs) items.push({ label, hint: "View", run: () => setTab(id) });
+    items.push({ label: state.paused ? "Resume auto-refresh" : "Pause auto-refresh", hint: "Action", run: () => $("pause-btn").click() });
+    items.push({ label: "Refresh now", hint: "Action", run: () => fetchSnapshot(true) });
+    if (snap) {
+      for (const r of snap.relays || []) items.push({ label: r.name, hint: `Relay · ${r.state_label}`, run: () => { setTab("fleet"); state.relaySearch = r.name; $("relay-search").value = r.name; renderAll(); } });
+      for (const m of ((snap.ninerouter || {}).model_usage || [])) items.push({ label: m.id, hint: `Model · ${formatCompact(m.requests_24h)} req 24h`, run: () => { setTab("models"); state.modelSearch = m.id; $("model-search").value = m.id; renderAll(); } });
+      for (const pr of (((snap.prs || {}).items) || []).slice(0, 40)) items.push({ label: `${pr.ref} — ${pr.title}`, hint: `PR · ${pr.state}`, run: () => { setTab("prs"); if (pr.url) window.open(pr.url, "_blank", "noopener"); } });
+    }
+    const q = state.paletteQuery.trim().toLowerCase();
+    return (q ? items.filter((i) => `${i.label} ${i.hint}`.toLowerCase().includes(q)) : items).slice(0, 14);
+  }
+
+  function renderPalette() {
+    const list = $("palette-list");
+    list.replaceChildren();
+    const items = paletteItems();
+    state.paletteItems = items;
+    if (state.paletteIndex >= items.length) state.paletteIndex = Math.max(0, items.length - 1);
+    if (!items.length) {
+      list.appendChild(el("p", { class: "empty-cell" }, "No matches"));
+      return;
+    }
+    items.forEach((item, i) => {
+      list.appendChild(el("button", {
+        type: "button", class: "palette-item", role: "option",
+        "aria-selected": String(i === state.paletteIndex), "data-fkey": `palette:${i}`,
+        onclick: () => runPaletteItem(i),
+      },
+        el("span", { class: "mono", style: "font-size:12px" }, item.label),
+        el("span", { class: "meta-text" }, item.hint)));
+    });
+  }
+
+  function runPaletteItem(i) {
+    const item = (state.paletteItems || [])[i];
+    const dlg = $("palette-dialog");
+    if (dlg.open) dlg.close();
+    if (item) item.run();
+  }
+
+  function openPalette() {
+    state.paletteQuery = "";
+    state.paletteIndex = 0;
+    $("palette-input").value = "";
+    renderPalette();
+    const dlg = $("palette-dialog");
+    if (typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
+    $("palette-input").focus();
+  }
+
+  function startPollProgress() {
+    clearInterval(state.pollProgressTimer);
+    state.pollProgressTimer = setInterval(() => {
+      const bar = $("poll-progress-bar");
+      if (!bar) return;
+      if (state.paused) { bar.style.width = "100%"; bar.style.opacity = "0.35"; return; }
+      bar.style.opacity = "1";
+      if (!state.lastFetchAt) { bar.style.width = "0%"; return; }
+      const pct = Math.max(0, Math.min(100, 100 - ((Date.now() - state.lastFetchAt) / state.pollIntervalMs) * 100));
+      bar.style.width = `${pct}%`;
+    }, 250);
   }
 
   async function fetchSnapshot(force = false) {
@@ -1083,6 +1283,7 @@
         errBanner.hidden = true;
         // KPIs update persistent nodes via textContent only — safe to refresh
         // the clock/stale state without rebuilding focusable subtrees.
+        state.lastFetchAt = Date.now();
         if (state.snapshot) renderKPIs(state.snapshot);
         return;
       }
@@ -1092,6 +1293,7 @@
       state.etag = res.headers.get("ETag") || null;
       const prevGen = state.snapshot && state.snapshot.generated_at;
       state.snapshot = await res.json();
+      state.lastFetchAt = Date.now();
       errBanner.hidden = true;
       if (state.snapshot.generated_at === prevGen) {
         state.newTaskKeys = new Set();
@@ -1113,8 +1315,9 @@
   }
 
   function schedulePoll() {
-    if (state.timerId) clearInterval(state.timerId);
+    clearInterval(state.timerId);
     const ms = Math.max(5, (state.snapshot && state.snapshot.poll_interval_seconds) || 15) * 1000;
+    state.pollIntervalMs = ms;
     state.timerId = setInterval(() => {
       if (!state.paused && !document.hidden) fetchSnapshot(false);
     }, ms);
@@ -1236,6 +1439,70 @@
     setTab("work");
     setTaskFilter("all");
   });
+
+  $("palette-btn").addEventListener("click", openPalette);
+  $("palette-close").addEventListener("click", () => $("palette-dialog").close());
+  $("palette-dialog").addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) e.currentTarget.close();
+  });
+  $("palette-input").addEventListener("input", (e) => {
+    state.paletteQuery = e.target.value;
+    state.paletteIndex = 0;
+    renderPalette();
+  });
+  $("palette-dialog").addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); state.paletteIndex++; renderPalette(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); state.paletteIndex = Math.max(0, state.paletteIndex - 1); renderPalette(); }
+    else if (e.key === "Enter") { e.preventDefault(); runPaletteItem(state.paletteIndex); }
+  });
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openPalette();
+    } else if (e.key === "/" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+      const map = { fleet: "relay-search", work: "task-search", models: "model-search" };
+      const target = map[state.tab] ? $(map[state.tab]) : null;
+      e.preventDefault();
+      if (target) target.focus(); else openPalette();
+    }
+  });
+  $("model-search").addEventListener("input", (e) => {
+    state.modelSearch = e.target.value;
+    renderAll();
+  });
+  for (const attr of ["chart-metric", "chart-gran"]) {
+    document.querySelectorAll(`[data-${attr}]`).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(`[data-${attr}]`).forEach((b) => {
+          const on = b === btn;
+          b.classList.toggle("active", on);
+          b.setAttribute("aria-pressed", String(on));
+        });
+        if (attr === "chart-metric") state.chartMetric = btn.dataset.chartMetric;
+        else state.chartGran = btn.dataset.chartGran;
+        renderAll();
+      });
+    });
+  }
+  const SORT_LABELS = { req24: "Req 24h", tokens: "Tokens 24h", cost: "Cost 24h" };
+  document.querySelectorAll("[data-sort]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.sort;
+      if (state.modelSort.key === key) state.modelSort.dir *= -1;
+      else state.modelSort = { key, dir: -1 };
+      document.querySelectorAll("[data-sort]").forEach((b) => {
+        const on = b.dataset.sort === state.modelSort.key;
+        b.textContent = `${SORT_LABELS[b.dataset.sort]}${on ? (state.modelSort.dir > 0 ? " ↑" : " ↓") : ""}`;
+        const th = b.closest("th");
+        if (th) {
+          if (on) th.setAttribute("aria-sort", state.modelSort.dir > 0 ? "ascending" : "descending");
+          else th.removeAttribute("aria-sort");
+        }
+      });
+      renderAll();
+    });
+  });
+  startPollProgress();
 
   const hashParams = new URLSearchParams(location.hash.slice(1));
   if (hashParams.get("window") && hashParams.get("window") in WINDOW_MS) setWindow(hashParams.get("window"));

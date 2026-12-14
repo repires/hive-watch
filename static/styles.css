@@ -955,3 +955,100 @@ html {
 .btn-secondary {
   border-color: #546c8c;
 }
+
+/* Inspiration round: poll progress, token mix, chart, share bars, palette */
+.poll-progress {
+  height: 3px;
+  background: var(--bg-surface);
+}
+
+#poll-progress-bar {
+  height: 100%;
+  width: 0%;
+  background: var(--sky);
+}
+
+.token-mix {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.token-mix-bar {
+  display: flex;
+  height: 14px;
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+
+.token-mix-bar > div {
+  height: 100%;
+}
+
+.chart-controls {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.sort-btn {
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sort-btn:hover {
+  color: var(--text-primary);
+}
+
+.share-bar {
+  height: 6px;
+  min-inline-size: 56px;
+  border-radius: 999px;
+  background: #1e293b;
+  overflow: hidden;
+}
+
+.share-fill {
+  height: 100%;
+  background: var(--sky);
+  border-radius: 999px;
+}
+
+.palette-list {
+  max-block-size: 340px;
+  margin-top: 10px;
+}
+
+.palette-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+  min-block-size: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.palette-item[aria-selected="true"] {
+  border-color: var(--sky);
+  background: var(--bg-hover);
+}

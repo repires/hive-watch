@@ -26,10 +26,12 @@
         <button type="button" class="chip" data-window="all" aria-pressed="false">All</button>
       </div>
       <span class="meta-text" id="updated-at">Updated —</span>
+      <button type="button" class="btn btn-secondary" id="palette-btn">Search <span class="meta-text">Ctrl+K</span></button>
       <button type="button" class="btn btn-secondary" id="pause-btn" aria-pressed="false">Pause</button>
       <button type="button" class="btn btn-primary" id="refresh-btn">Refresh</button>
     </div>
   </header>
+  <div class="poll-progress" aria-hidden="true"><div id="poll-progress-bar"></div></div>
 
   <nav class="tabbar">
     <div class="tablist" role="tablist" aria-label="Dashboard views">
@@ -96,6 +98,7 @@
         <div id="attention-list" class="attention-list">
           <p class="empty-cell">Loading…</p>
         </div>
+        <div id="sources-row" class="nr-meta-row" aria-label="Collector source health"></div>
       </section>
 
         <section class="card" aria-labelledby="h-throughput">
@@ -328,10 +331,12 @@
           <article class="usage-tile">
             <span class="usage-label">Total Requests</span>
             <span class="usage-num mono" id="u-requests">—</span>
+            <span class="usage-note" id="u-req-note"></span>
           </article>
           <article class="usage-tile">
             <span class="usage-label">Total Input Tokens</span>
             <span class="usage-num mono u-orange" id="u-input">—</span>
+            <span class="usage-note" id="u-in-note"></span>
           </article>
           <article class="usage-tile">
             <span class="usage-label">Cached Tokens</span>
@@ -347,6 +352,34 @@
             <span class="usage-note">Estimated, not actual billing</span>
           </article>
         </div>
+        <div class="token-mix" aria-label="Token mix">
+          <div class="token-mix-bar" id="token-mix-bar"></div>
+          <p class="meta-text" id="token-mix-legend">Token mix loads with usage data.</p>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="h-usage-chart">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 id="h-usage-chart">Usage Trend</h2>
+            <span class="meta-text" id="chart-headline"></span>
+            <span class="pill pill-muted mono" id="chart-delta">—</span>
+          </div>
+          <div class="chart-controls">
+            <div class="pill-segment" role="group" aria-label="Chart metric">
+              <button type="button" class="seg-btn active" data-chart-metric="requests" aria-pressed="true">Requests</button>
+              <button type="button" class="seg-btn" data-chart-metric="tokens" aria-pressed="false">Tokens</button>
+              <button type="button" class="seg-btn" data-chart-metric="est_cost" aria-pressed="false">Cost</button>
+            </div>
+            <div class="pill-segment" role="group" aria-label="Chart granularity">
+              <button type="button" class="seg-btn active" data-chart-gran="hourly" aria-pressed="true">Hourly 48h</button>
+              <button type="button" class="seg-btn" data-chart-gran="daily" aria-pressed="false">Daily 60d</button>
+            </div>
+          </div>
+        </div>
+        <div id="usage-chart" class="spark-wrap">
+          <p class="empty-cell">Loading chart…</p>
+        </div>
       </section>
 
       <section class="card" aria-labelledby="h-9router">
@@ -358,6 +391,10 @@
           <span class="meta-text" id="nr-window-meta">Logged requests, last 24h</span>
         </div>
 
+        <div class="search-row">
+          <label for="model-search" class="visually-hidden">Filter models by name or provider</label>
+          <input id="model-search" type="search" class="search-input" placeholder="Search model or provider…">
+        </div>
         <div class="nr-meta-row" id="nr-meta-row"></div>
 
         <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="nr-table-caption">
@@ -367,16 +404,17 @@
               <tr>
                 <th scope="col">Model</th>
                 <th scope="col" class="col-optional">Provider</th>
-                <th scope="col" class="num">Req 24h</th>
+                <th scope="col" class="num" aria-sort="descending"><button type="button" class="sort-btn" data-sort="req24">Req 24h ↓</button></th>
                 <th scope="col" class="num col-optional">Req 1h</th>
-                <th scope="col" class="num col-optional">Tokens 24h</th>
-                <th scope="col" class="num col-optional">Cost 24h</th>
+                <th scope="col" class="num col-optional"><button type="button" class="sort-btn" data-sort="tokens">Tokens 24h</button></th>
+                <th scope="col" class="num col-optional"><button type="button" class="sort-btn" data-sort="cost">Cost 24h</button></th>
+                <th scope="col" class="num col-optional">Share</th>
                 <th scope="col">Tasks</th>
                 <th scope="col" class="num">PRs</th>
               </tr>
             </thead>
             <tbody id="nr-models-body">
-              <tr><td colspan="8" class="empty-cell">Loading 9Router telemetry…</td></tr>
+              <tr><td colspan="9" class="empty-cell">Loading 9Router telemetry…</td></tr>
             </tbody>
           </table>
         </div>
@@ -384,6 +422,18 @@
       </section>
     </section>
   </main>
+
+  <dialog id="palette-dialog" class="modal" aria-labelledby="palette-title">
+    <div class="modal-header">
+      <h2 id="palette-title">Quick nav</h2>
+      <button type="button" class="btn btn-secondary" id="palette-close">Close</button>
+    </div>
+    <div class="search-row">
+      <label for="palette-input" class="visually-hidden">Jump to a view, relay, model, or action</label>
+      <input id="palette-input" type="search" class="search-input" placeholder="Jump to view, relay, model, action… (↑↓ + Enter)" autocomplete="off">
+    </div>
+    <div id="palette-list" class="simple-list palette-list" role="listbox" aria-label="Quick nav results"></div>
+  </dialog>
 
   <dialog id="relay-dialog" class="modal" aria-labelledby="dialog-title">
     <div class="modal-header">

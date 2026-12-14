@@ -743,6 +743,43 @@ def query_model_usage(
     return sorted(found.values(), key=lambda r: (-r["requests_24h"], r["id"]))
 
 
+def query_usage_timeseries(con: sqlite3.Connection, now: dt.datetime) -> dict[str, list[dict[str, Any]]]:
+    """Zero-filled hourly (48h) and daily (60d) usage buckets for charts/deltas."""
+    tokens_expr = "COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)"
+
+    def _zero(t: str) -> dict[str, Any]:
+        return {"t": t, "requests": 0, "tokens": 0, "est_cost": 0.0}
+
+    hour_start = now.replace(minute=0, second=0, microsecond=0)
+    hourly_labels = [_iso_ms(hour_start - dt.timedelta(hours=h)) for h in range(47, -1, -1)]
+    hourly_found: dict[str, dict[str, Any]] = {}
+    for t, reqs, tokens, cost in con.execute(
+        f"""
+        SELECT strftime('%Y-%m-%dT%H:00:00.000Z', timestamp) AS bucket, COUNT(*),
+               SUM({tokens_expr}), SUM(COALESCE(cost, 0.0))
+        FROM usageHistory WHERE timestamp >= ? GROUP BY bucket
+        """,
+        (hourly_labels[0],),
+    ):
+        hourly_found[str(t)] = {"t": str(t), "requests": int(reqs or 0), "tokens": int(tokens or 0), "est_cost": round(float(cost or 0.0), 2)}
+    hourly = [hourly_found.get(label) or _zero(label) for label in hourly_labels]
+
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    daily_labels = [(day_start - dt.timedelta(days=d)).strftime("%Y-%m-%d") for d in range(59, -1, -1)]
+    daily_found: dict[str, dict[str, Any]] = {}
+    for t, reqs, tokens, cost in con.execute(
+        f"""
+        SELECT date(timestamp) AS bucket, COUNT(*),
+               SUM({tokens_expr}), SUM(COALESCE(cost, 0.0))
+        FROM usageHistory WHERE timestamp >= ? GROUP BY bucket
+        """,
+        (_iso_ms(day_start - dt.timedelta(days=59)),),
+    ):
+        daily_found[str(t)] = {"t": str(t), "requests": int(reqs or 0), "tokens": int(tokens or 0), "est_cost": round(float(cost or 0.0), 2)}
+    daily = [daily_found.get(label) or _zero(label) for label in daily_labels]
+    return {"hourly": hourly, "daily": daily}
+
+
 class Collector:
     """Thread-safe background collector with in-memory snapshot caching."""
 
@@ -849,6 +886,7 @@ class Collector:
             "log_window": self.config.ninerouter_log_since,
             "telemetry": parse_9router_logs(""),
             "model_usage": [],
+            "timeseries": {"hourly": [], "daily": []},
         }
         if not self.config.ninerouter_url:
             info["status"] = "disabled"
@@ -912,6 +950,7 @@ class Collector:
                     c7 = _iso_ms(now_utc - dt.timedelta(days=7))
                     llm_windows = query_llm_windows(con, now_utc)
                     info["model_usage"] = query_model_usage(con, configured_models, now_utc)
+                    info["timeseries"] = query_usage_timeseries(con, now_utc)
                     # Load apiKeys map and recent usageHistory (last 7d) for per-task model attribution
                     key_to_relay: dict[str, str] = {}
                     for k_val, k_name in con.execute("SELECT key, name FROM apiKeys WHERE isActive = 1").fetchall():
@@ -1291,6 +1330,13 @@ class Collector:
                 "hives_healthy": sum(1 for h in hives if h["healthy"]),
                 "prs_open": sum(1 for p in prs if p["state"] == "open"),
                 "prs_total": len(prs),
+            },
+            "sources": {
+                "docker_relays": "ok" if docker_items else "unavailable",
+                "hive_registry": "ok" if registry_names else "unavailable",
+                "github_prs": "error" if prs_error else ("ok" if self.config.github_author else "skipped"),
+                "ninerouter_db": "ok" if ninerouter.get("llm_windows") else "unavailable",
+                "ninerouter_gateway": "ok" if ninerouter.get("healthy") else "down",
             },
             "work_done": work_done,
             "ninerouter": ninerouter,
