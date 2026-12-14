@@ -197,6 +197,65 @@ class TestCollector(unittest.TestCase):
         self.assertEqual(win["primary_model"], "openrouter/meta/muse-ember-1.1:free")
         self.assertEqual(win["llm_calls"], 3)
 
+    def test_attribute_window_prefers_declared_alias_over_pool_top(self) -> None:
+        t0 = dt.datetime(2026, 12, 14, 2, 0, 0, tzinfo=dt.timezone.utc).timestamp()
+        rows = [
+            (t0 + 60, "openrouter/meta/muse-ember-1.1:free", "k-other", 100),
+            (t0 + 120, "openrouter/meta/muse-ember-1.1:free", "k-other", 100),
+            (t0 + 180, "nvidia/poolside/laguna-xs-2.1", "k-other", 50),
+        ]
+        win = attribute_task_models(
+            rows,
+            {"k-other": "Default Key"},
+            "hive-omp-relay-9",
+            "2026-12-14T02:00:00Z",
+            "2026-12-14T02:04:00Z",
+            fallback_model="9router/hive-free",
+        )
+        self.assertEqual(win["attribution"], "window")
+        self.assertEqual(win["primary_model"], "9router/hive-free")
+        self.assertEqual(win["models"][0]["id"], "openrouter/meta/muse-ember-1.1:free")
+        self.assertEqual(win["llm_calls"], 3)
+
+    def test_attribute_resolved_model_takes_precedence(self) -> None:
+        t0 = dt.datetime(2026, 12, 14, 2, 0, 0, tzinfo=dt.timezone.utc).timestamp()
+        rows = [(t0 + 60, "openrouter/meta/muse-ember-1.1:free", "k-other", 100)]
+        res = attribute_task_models(
+            rows,
+            {"k-other": "Default Key"},
+            "hive-omp-relay-9",
+            "2026-12-14T02:00:00Z",
+            "2026-12-14T02:01:00Z",
+            fallback_model="9router/hive-free",
+            resolved_model="anthropic/claude-sonnet-5-5",
+        )
+        self.assertEqual(res["attribution"], "resolved")
+        self.assertEqual(res["primary_model"], "anthropic/claude-sonnet-5-5")
+        self.assertEqual(res["models"][0]["id"], "anthropic/claude-sonnet-5-5")
+
+    def test_attribute_resolved_exact_keeps_all_models_and_summed_calls(self) -> None:
+        t0 = dt.datetime(2026, 12, 14, 2, 0, 0, tzinfo=dt.timezone.utc).timestamp()
+        rows = [
+            (t0 + 60, "anthropic/claude-sonnet-5-5", "k-relay1", 100),
+            (t0 + 120, "anthropic/claude-sonnet-5-5", "k-relay1", 100),
+            (t0 + 180, "nvidia/poolside/laguna-xs-2.1", "k-relay1", 50),
+            (t0 + 240, "nvidia/poolside/laguna-xs-2.1", "k-relay1", 50),
+            (t0 + 300, "nvidia/poolside/laguna-xs-2.1", "k-relay1", 50),
+        ]
+        res = attribute_task_models(
+            rows,
+            {"k-relay1": "hive-omp-relay-1"},
+            "hive-omp-relay-1",
+            "2026-12-14T02:00:00Z",
+            "2026-12-14T02:06:00Z",
+            resolved_model="anthropic/claude-sonnet-5-5",
+        )
+        self.assertEqual(res["attribution"], "resolved")
+        self.assertEqual(res["call_scope"], "exact")
+        self.assertEqual(res["primary_model"], "anthropic/claude-sonnet-5-5")
+        self.assertEqual(res["llm_calls"], 5)
+        self.assertEqual({m["id"] for m in res["models"]}, {"anthropic/claude-sonnet-5-5", "nvidia/poolside/laguna-xs-2.1"})
+
     def test_attribute_pr_models_matches_task_and_falls_back_to_window(self) -> None:
         runs = [
             {

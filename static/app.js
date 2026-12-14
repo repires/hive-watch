@@ -141,6 +141,29 @@
     node.className = `pill pill-${tone}`;
   }
 
+  // Single threshold/tone definitions shared by KPIs, tables, and attention.
+  const RATE_GREEN = 75;
+  const RATE_AMBER = 50;
+  function taskRateTone(rate) {
+    if (rate === null || rate === undefined) return "muted";
+    return rate >= RATE_GREEN ? "green" : rate >= RATE_AMBER ? "amber" : "red";
+  }
+  function hiveTone(ready, total) {
+    if (total && ready === total) return "green";
+    if (!ready) return "red";
+    return "amber";
+  }
+  function staleThresholdSec(snap) {
+    return Math.max(90, (snap.poll_interval_seconds || 15) * 4);
+  }
+  function fmtBucket(t, hourly) {
+    const d = new Date(t);
+    if (Number.isNaN(d.getTime())) return String(t);
+    return hourly
+      ? d.toLocaleString([], { day: "numeric", hour: "2-digit", minute: "2-digit" })
+      : d.toLocaleDateString([], { month: "short", day: "numeric" });
+  }
+
   function renderKPIs(snap) {
     const s = snap.summary;
     const nr = snap.ninerouter;
@@ -151,14 +174,21 @@
 
     const gen = new Date(snap.generated_at);
     const ageSec = Math.max(0, Math.floor((Date.now() - gen.getTime()) / 1000));
-    const staleThreshold = Math.max(90, (snap.poll_interval_seconds || 15) * 4);
-    const isStale = ageSec > staleThreshold;
+    const isStale = ageSec > staleThresholdSec(snap);
     $("updated-at").textContent = isStale
       ? `Stale · last update ${formatAgo(snap.generated_at)}`
       : `Updated ${gen.toLocaleTimeString([], { hour12: false })}`;
 
     const dot = $("global-dot");
-    dot.className = "brand-dot" + (isStale ? " down" : (!nr.healthy || s.error > 0 ? " degraded" : ""));
+    const degraded = !nr.healthy || s.error > 0;
+    dot.className = "brand-dot" + (isStale ? " down" : (degraded ? " degraded" : ""));
+    const gs = $("global-status");
+    if (gs) {
+      if (isStale) setPill(gs, "Stale", "red");
+      else if (degraded) setPill(gs, "Degraded", "amber");
+      else setPill(gs, "Operational", "green");
+      gs.title = isStale ? "Collector snapshot is stale — see Needs Attention" : degraded ? "Gateway down or relays in error — see Needs Attention" : "All sources reporting healthy";
+    }
 
     $("kpi-relays").textContent = String(s.relays_total);
     setPill($("kpi-working"), `${s.working} working`, s.working > 0 ? "green" : "muted");
@@ -189,7 +219,7 @@
     setPill(
       $("kpi-hives-health"),
       `${s.hives_healthy}/${s.hives_total} full`,
-      s.hives_total && s.hives_healthy === s.hives_total ? "green" : "amber"
+      hiveTone(s.hives_healthy, s.hives_total)
     );
     $("kpi-hives-sub").textContent = s.hives_healthy === s.hives_total
       ? "All hives fully connected"
@@ -197,14 +227,17 @@
 
     const wd = (snap.work_done && snap.work_done[state.window]) || null;
     const winLabel = state.window === "all" ? "All Time" : state.window;
-    $("kpi-prs-label").textContent = `Work Done (${winLabel})`;
+    const prsLabel = $("kpi-prs-label");
+    if (prsLabel.firstChild) prsLabel.firstChild.nodeValue = `Work Done (${winLabel}) `;
+    else prsLabel.textContent = `Work Done (${winLabel})`;
     if (wd) {
       $("kpi-prs").textContent = `${wd.tasks_ok} tasks · ${wd.prs_total} PRs`;
       setPill(
         $("kpi-tasks-ratio"),
         wd.task_rate !== null ? `${wd.task_rate}% ok` : `${wd.tasks_ok} ok`,
-        wd.task_rate === null ? "muted" : wd.task_rate >= 70 ? "green" : "amber"
+        taskRateTone(wd.task_rate)
       );
+      $("kpi-tasks-ratio").title = `${wd.tasks_total} tasks in window · green ≥75%, amber 50–74%, red <50%`;
       $("kpi-prs-sub").textContent = `${wd.prs_open} open · ${wd.prs_merged} merged · ${formatCompact(wd.llm_requests)} LLM reqs`;
     } else {
       $("kpi-prs").textContent = `${s.prs_open} open`;
@@ -234,26 +267,37 @@
       const now = new Date();
       mins = Math.max(1, (now - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 60000);
     }
-    $("u-req-note").textContent = mins ? `${formatCompact(Math.round((u.requests || 0) / mins))} rpm avg` : "";
-    $("u-in-note").textContent = mins ? `${formatCompact(Math.round((u.input_tokens ?? u.tokens ?? 0) / mins))} tpm avg (input)` : "";
+    const winName = state.usageWin === "today" ? "elapsed today" : state.usageWin;
+    $("u-req-note").textContent = mins ? `${formatCompact(Math.round((u.requests || 0) / mins))} rpm avg over ${winName}` : "";
+    $("u-in-note").textContent = mins ? `${formatCompact(Math.round((u.input_tokens ?? u.tokens ?? 0) / mins))} tpm avg (input) over ${winName}` : "";
     const bar = $("token-mix-bar");
     bar.replaceChildren();
     const inp = Number(u.input_tokens ?? u.tokens ?? 0);
     const cached = Math.min(inp, Number(u.cached_tokens ?? 0));
     const outp = Number(u.output_tokens ?? 0);
     const total = inp + outp;
+    const legend = $("token-mix-legend");
     if (total > 0) {
+      bar.setAttribute("role", "img");
+      bar.setAttribute("aria-label", `Token mix (${state.usageWin}): input ${fmtInt(inp)} tokens (cached ${fmtInt(cached)}, ${((cached / Math.max(1, inp)) * 100).toFixed(0)}% of input), output ${fmtInt(outp)}; total ${fmtInt(total)}.`);
       const segs = [
-        { v: cached, c: "#60a5fa", label: "Cached" },
-        { v: inp - cached, c: "#f97316", label: "Input (uncached)" },
-        { v: outp, c: "#3fb950", label: "Output" },
+        { v: cached, c: "var(--sky)", label: "Cached" },
+        { v: inp - cached, c: "var(--violet)", label: "Input (uncached)" },
+        { v: outp, c: "var(--green)", label: "Output" },
       ].filter((s) => s.v > 0);
       for (const s of segs) {
-        bar.appendChild(el("div", { style: `width:${((s.v / total) * 100).toFixed(1)}%;background:${s.c}`, title: `${s.label}: ${fmtInt(s.v)} (${((s.v / total) * 100).toFixed(1)}%)` }));
+        bar.appendChild(el("div", { style: `width:${((s.v / total) * 100).toFixed(1)}%;background:${s.c}`, title: `${s.label}: ${fmtInt(s.v)} (${((s.v / total) * 100).toFixed(1)}% of input+output)` }));
       }
-      $("token-mix-legend").textContent = segs.map((s) => `${s.label} ${((s.v / total) * 100).toFixed(0)}%`).join(" · ") + " — parts reconcile to total input + output tokens";
+      legend.replaceChildren();
+      segs.forEach((s, i) => {
+        if (i > 0) legend.appendChild(document.createTextNode(" · "));
+        legend.appendChild(el("span", { class: "swatch", style: `background:${s.c}`, "aria-hidden": "true" }));
+        legend.appendChild(document.createTextNode(`${s.label} ${fmtInt(s.v)} (${((s.v / total) * 100).toFixed(0)}% of input+output)`));
+      });
     } else {
-      $("token-mix-legend").textContent = "No token data in selected window.";
+      bar.removeAttribute("role");
+      bar.removeAttribute("aria-label");
+      legend.textContent = "No token data in selected window.";
     }
   }
 
@@ -287,37 +331,52 @@
     const prevSum = buckets.slice(0, half).reduce((a, b) => a + (Number(b[metric]) || 0), 0);
     const currSum = buckets.slice(half).reduce((a, b) => a + (Number(b[metric]) || 0), 0);
     const total = prevSum + currSum;
-    $("chart-headline").textContent = `${labelOf} total ${metric === "est_cost" ? fmt(total) : fmt(total)} · ${state.chartGran === "hourly" ? "last 48h" : "last 60d"}`;
+    const hourlyG = state.chartGran === "hourly";
+    const fmtExact = metric === "est_cost" ? (v) => `$${Number(v || 0).toFixed(2)}` : (v) => Math.round(v || 0).toLocaleString("en-US");
+    $("chart-headline").textContent = `${labelOf} total ${fmt(total)} · ${hourlyG ? "last 48h" : "last 60d"}`;
     if (prevSum > 0) {
       const pct = Math.round(((currSum - prevSum) / prevSum) * 100);
-      setPill($("chart-delta"), `${pct >= 0 ? "+" : ""}${pct}% vs prev ${state.chartGran === "hourly" ? "24h" : "30d"}`, pct >= 0 ? "green" : "amber");
+      const arrow = pct > 0 ? "▲" : pct < 0 ? "▼" : "●";
+      const word = pct > 0 ? "up" : pct < 0 ? "down" : "flat";
+      const tone = pct === 0 ? "muted" : metric === "est_cost" ? (pct > 0 ? "amber" : "green") : "sky";
+      setPill($("chart-delta"), `${arrow} ${pct > 0 ? "+" : ""}${pct}% ${word} vs prev ${hourlyG ? "24h" : "30d"}`, tone);
     } else {
       setPill($("chart-delta"), "no prev period", "muted");
+    }
+    if (total === 0) {
+      wrap.appendChild(el("p", { class: "empty-cell" }, "No logged usage in this period."));
+      return;
     }
     const W = 880;
     const H = 180;
     const base = 158;
     const maxV = Math.max(1, ...buckets.map((b) => Number(b[metric]) || 0));
+    const peakIdx = buckets.reduce((bi, b, i) => (Number(b[metric]) || 0) > (Number(buckets[bi][metric]) || 0) ? i : bi, 0);
     const barW = W / buckets.length;
-    const color = metric === "requests" ? "#58a6ff" : metric === "tokens" ? "#bc8cff" : "#f0b429";
-    const summary = `${labelOf} chart, ${state.chartGran} buckets: total ${fmt(total)}`;
+    const colorVar = metric === "requests" ? "var(--sky)" : metric === "tokens" ? "var(--violet)" : "var(--amber)";
+    const summary = `${labelOf} chart (${fmtBucket(buckets[0].t, hourlyG)} to ${fmtBucket(buckets[buckets.length - 1].t, hourlyG)} local, ${hourlyG ? "hourly" : "daily"} buckets): total ${fmt(total)}, peak ${fmt(maxV)} at ${fmtBucket(buckets[peakIdx].t, hourlyG)}.`;
     const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", class: "usage-chart-svg" });
-    svg.appendChild(svgEl("line", { x1: 0, y1: base, x2: W, y2: base, stroke: "#334563", "stroke-width": 1 }));
+    svg.appendChild(svgEl("line", { x1: 0, y1: base, x2: W, y2: base, style: "stroke:var(--border-strong)", "stroke-width": 1 }));
     buckets.forEach((b, i) => {
       const v = Number(b[metric]) || 0;
       if (!v) return;
       const h = (v / maxV) * 140;
-      const r = svgEl("rect", { x: (i * barW + 1).toFixed(1), y: (base - h).toFixed(1), width: Math.max(1, barW - 2).toFixed(1), height: h.toFixed(1), fill: color });
-      r.appendChild(svgEl("title", {}, `${b.t}: ${fmt(v)}`));
+      const r = svgEl("rect", { x: (i * barW + 1).toFixed(1), y: (base - h).toFixed(1), width: Math.max(1, barW - 2).toFixed(1), height: h.toFixed(1), style: `fill:${colorVar}` });
+      r.appendChild(svgEl("title", {}, `${fmtBucket(b.t, hourlyG)}: ${fmtExact(v)} ${labelOf}`));
       svg.appendChild(r);
     });
     const svgWrap = el("div", { role: "img", "aria-label": summary, "aria-describedby": "chart-data" });
     svgWrap.appendChild(svg);
     wrap.appendChild(svgWrap);
-    wrap.appendChild(el("table", { id: "chart-data", class: "visually-hidden" },
-      el("caption", {}, summary),
-      el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Bucket"), el("th", { scope: "col" }, labelOf))),
-      el("tbody", {}, ...buckets.map((b) => el("tr", {}, el("td", {}, b.t), el("td", {}, fmt(b[metric] || 0)))))));
+    wrap.appendChild(el("div", { class: "chart-axis", "aria-hidden": "true" },
+      el("span", {}, fmtBucket(buckets[0].t, hourlyG)),
+      el("span", {}, `peak ${fmt(maxV)}`),
+      el("span", {}, fmtBucket(buckets[buckets.length - 1].t, hourlyG))));
+    wrap.appendChild(el("details", { class: "chart-data", id: "chart-data" },
+      el("summary", {}, "Data table (exact values)"),
+      el("table", {},
+        el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Bucket"), el("th", { scope: "col" }, labelOf))),
+        el("tbody", {}, ...buckets.map((b) => el("tr", {}, el("td", {}, fmtBucket(b.t, hourlyG)), el("td", {}, fmtExact(b[metric] || 0))))))));
   }
 
   function renderWorkDone(snap) {
@@ -338,7 +397,7 @@
       const m = wd[item.key];
       if (!m) continue;
       const selected = state.window === item.key;
-      const rateTone = m.task_rate === null ? "muted" : m.task_rate >= 75 ? "green" : m.task_rate >= 50 ? "amber" : "red";
+      const rateTone = taskRateTone(m.task_rate);
       const tr = el("tr", {
         class: `clickable${selected ? " row-selected" : ""}`,
         onclick: () => setWindow(item.key),
@@ -355,7 +414,7 @@
           el("div", { style: "display:flex;gap:5px;flex-wrap:wrap" },
             el("span", { class: "pill pill-green" }, `${m.prs_open} open`),
             el("span", { class: "pill pill-violet" }, `${m.prs_merged} merged`),
-            el("span", { class: "pill pill-muted" }, `${m.prs_closed} closed`)
+            el("span", { class: "pill pill-red" }, `${m.prs_closed} closed`)
           )
         ),
         el("td", { class: "num mono col-optional" }, formatCompact(m.llm_requests)),
@@ -371,21 +430,27 @@
     return parts.length > 1 ? parts[parts.length - 1] : id;
   }
 
-  function formatModelBadge(primary, models, attribution) {
+  function formatModelBadge(primary, models, attribution, scope) {
     if (!primary) return el("span", { class: "meta-text" }, "—");
-    const list = (models && models.length) ? models : [{ id: primary, calls: 0 }];
+    let list = (models && models.length) ? [...models] : [{ id: primary, calls: 0 }];
+    if (attribution === "window" && primary && !list.some((m) => m.id === primary)) {
+      list = [{ id: primary, calls: 0 }, ...list];
+    }
+    const windowish = attribution === "window" || scope === "window";
     const sourceNote = attribution === "exact"
       ? "exact relay key"
-      : attribution === "window"
-        ? "shared 9Router pool calls during this window (not relay-exclusive)"
-        : "";
+      : attribution === "resolved"
+        ? (windowish ? "resolved model reported by relay/hub; call counts are shared-pool window totals" : "resolved model reported by relay/hub")
+        : attribution === "window"
+          ? "declared combo first; shared 9Router pool calls during this window (not relay-exclusive)"
+          : "";
     const wrap = el("span", {
       style: "display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap",
       title: sourceNote ? `Source: ${sourceNote}` : primary,
     });
     for (const m of list) {
-      const tone = m.id.startsWith("nvidia/") ? "green" : m.id.startsWith("openrouter/") ? "sky" : "muted";
-      const label = m.calls ? `${attribution === "window" ? "~" : ""}${shortModelName(m.id)} (${formatCompact(m.calls)})` : shortModelName(m.id);
+      const tone = "muted";
+      const label = m.calls ? `${windowish && !(attribution === "resolved" && m.id === primary) ? "~" : ""}${shortModelName(m.id)} (${formatCompact(m.calls)})` : shortModelName(m.id);
       wrap.appendChild(
         el("span", {
           class: `pill pill-${tone} mono`,
@@ -394,8 +459,8 @@
         }, label)
       );
     }
-    if (attribution === "window") {
-      wrap.appendChild(el("span", { class: "pill pill-amber mono", style: "font-size:10px", title: sourceNote }, "pool"));
+    if (windowish) {
+      wrap.appendChild(el("span", { class: "pill pill-amber mono", style: "font-size:10px", title: sourceNote }, "shared pool"));
     }
     return wrap;
   }
@@ -471,9 +536,9 @@
       ? usage.map((u) => ({ id: u.id, provider: u.provider, req24: u.requests_24h, req1h: u.requests_1h, tokens: u.tokens_24h, cost: u.est_cost_24h }))
       : (tel.models || []).map((m) => ({ id: m.id, provider: m.provider, req24: m.succeeded, req1h: m.succeeded, tokens: null, cost: null }));
     $("nr-window-meta").textContent = usage.length ? "Logged requests, last 24h" : `Log window: ${nr.log_window || "1h"} (no DB usage)`;
+    const totalReq24All = rows.reduce((a, m) => a + (Number(m.req24) || 0), 0);
     const mq = state.modelSearch.trim().toLowerCase();
     if (mq) rows = rows.filter((m) => `${m.id} ${m.provider}`.toLowerCase().includes(mq));
-    const totalReq24 = rows.reduce((a, m) => a + (Number(m.req24) || 0), 0);
     const sk = state.modelSort.key;
     rows.sort((a, b) => {
       const av = sk === "tokens" ? (a.tokens || 0) : sk === "cost" ? (a.cost || 0) : (a.req24 || 0);
@@ -488,7 +553,7 @@
     for (const m of rows) {
       const shortName = m.id.includes("/") ? m.id.slice(m.id.indexOf("/") + 1) : m.id;
       const t = tally.get(m.id) || {};
-      const provTone = m.provider === "nvidia" ? "green" : m.provider === "openrouter" ? "sky" : "muted";
+      const provTone = "muted";
       const tOk = t.tasks_ok || 0;
       const tFail = t.tasks_fail || 0;
       const activeN = t.active_relays || 0;
@@ -514,8 +579,8 @@
           el("td", { class: "num mono col-optional" },
             el("div", { style: "display:flex;align-items:center;gap:6px;justify-content:flex-end" },
               el("div", { class: "share-bar", "aria-hidden": "true" },
-                el("div", { class: "share-fill", style: `width:${totalReq24 > 0 ? Math.max(2, ((m.req24 || 0) / totalReq24) * 100).toFixed(1) : 0}%` })),
-              el("span", {}, totalReq24 > 0 ? `${(((m.req24 || 0) / totalReq24) * 100).toFixed(1)}%` : "—"))),
+                el("div", { class: "share-fill", style: `width:${totalReq24All > 0 ? (((m.req24 || 0) / totalReq24All) * 100).toFixed(1) : 0}%` })),
+              el("span", {}, totalReq24All > 0 ? `${(((m.req24 || 0) / totalReq24All) * 100).toFixed(1)}%` : "—"))),
           el("td", {}, tasksCell),
           el("td", { class: "num mono" }, t.prs_total ? String(t.prs_total) : "—")
         )
@@ -549,7 +614,9 @@
       dl.appendChild(el("dd", {}, el("a", { href: relay.task.url, target: "_blank", rel: "noopener noreferrer" }, `${relay.task.repo}#${relay.task.issue}`)));
     }
     if (relay.task && relay.task.primary_model) {
-      const modeTag = relay.task.model_attribution === "exact" ? "exact relay key" : "shared pool window";
+      const modeTag = relay.task.model_attribution === "resolved"
+        ? (relay.task.model_scope === "window" ? "resolved model (pool-wide window counts)" : "resolved model")
+        : relay.task.model_attribution === "exact" ? "exact relay key" : "shared pool window";
       dl.appendChild(el("dt", {}, "Task Model(s)"));
       const mList = (relay.task.models || []).length
         ? relay.task.models.map((m) => `${m.id} (${m.calls})`).join(", ")
@@ -582,6 +649,7 @@
       }, "Copy command")));
 
     if (typeof dlg.showModal === "function") dlg.showModal();
+    $("dialog-close").focus();
   }
 
   function renderRelays(snap) {
@@ -595,7 +663,7 @@
       return true;
     });
 
-    $("relay-count-badge").textContent = `${list.length}/${snap.relays.length}`;
+    $("relay-count-badge").textContent = `${list.length} of ${snap.relays.length}`;
     const allRelays = snap.relays || [];
     const counts = {
       all: allRelays.length,
@@ -610,7 +678,7 @@
     const tbody = $("relays-body");
     tbody.replaceChildren();
     if (!list.length) {
-      tbody.appendChild(el("tr", {}, el("td", { colspan: 4, class: "empty-cell" }, "No matching relays")));
+      tbody.appendChild(el("tr", {}, el("td", { colspan: 4, class: "empty-cell" }, (snap.relays || []).length ? `No relays match — ${(snap.relays || []).length} total. Clear search or pick another state.` : "No relays reporting yet — collector may be starting or Docker is unreachable.")));
       return;
     }
 
@@ -622,7 +690,7 @@
             el("span", { class: "pill pill-green" }, "working"),
             el("a", { href: r.task.url, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px", onclick: (e) => e.stopPropagation() },
               `${r.task.repo}#${r.task.issue}`),
-            r.task.primary_model ? formatModelBadge(r.task.primary_model, r.task.models, r.task.model_attribution) : null
+            r.task.primary_model ? formatModelBadge(r.task.primary_model, r.task.models, r.task.model_attribution, r.task.model_scope) : null
           )
         : el("span", { class: `pill pill-${stateTone}` }, r.state_label);
 
@@ -648,11 +716,11 @@
 
     const groups = classifyPrs(prs.items || []);
     const sections = [
-      { key: "open_needs_attention", label: "Needs Attention", tone: "amber", states: ["all", "open"] },
-      { key: "open_draft", label: "Draft PRs", tone: "amber", states: ["all", "open", "draft"] },
-      { key: "open_active", label: "Open PRs", tone: "green", states: ["all", "open"] },
-      { key: "merged", label: "Merged", tone: "violet", states: ["all", "merged"] },
-      { key: "closed", label: "Closed", tone: "red", states: ["all", "closed"] },
+      { key: "open_needs_attention", label: "Needs Attention", pill: "Needs attention", tone: "amber", states: ["all", "open"] },
+      { key: "open_draft", label: "Draft PRs", pill: "Draft", tone: "sky", states: ["all", "open", "draft"] },
+      { key: "open_active", label: "Open PRs", pill: "Open", tone: "green", states: ["all", "open"] },
+      { key: "merged", label: "Merged", pill: "Merged", tone: "violet", states: ["all", "merged"] },
+      { key: "closed", label: "Closed", pill: "Closed", tone: "red", states: ["all", "closed"] },
     ];
 
     let shown = 0;
@@ -668,8 +736,8 @@
       } else {
         for (const pr of items) {
           const meta = el("div", { class: "pr-meta" },
-            el("span", { class: `pill pill-${sec.tone}` }, pr.state),
-            pr.primary_model ? formatModelBadge(pr.primary_model, pr.models, pr.model_attribution) : null,
+            el("span", { class: `pill pill-${sec.tone}` }, sec.pill),
+            pr.primary_model ? formatModelBadge(pr.primary_model, pr.models, pr.model_attribution, pr.model_scope) : null,
             pr.relay ? el("span", { class: "pill pill-muted mono", style: "font-size:11px" }, pr.relay) : null,
             el("span", {}, `updated ${formatAgo(pr.updated_at)}`)
           );
@@ -680,7 +748,7 @@
             el("li", { class: "pr-item" },
               el("div", { class: "pr-item-top" },
                 el("a", { class: "pr-link", "data-fkey": `pr:${pr.url}`, href: pr.url, target: "_blank", rel: "noopener noreferrer" },
-                  `${pr.ref} — ${pr.title}`)
+                  `${pr.ref} — ${pr.title}`, el("span", { class: "visually-hidden" }, "(opens in new tab)"))
               ),
               meta
             )
@@ -717,7 +785,7 @@
     }
     for (const h of hives) {
       const linkWrap = el("div", { style: "display:flex;gap:4px;flex-wrap:wrap" },
-        el("span", { class: `pill pill-${h.healthy ? "green" : "amber"} mono` }, `${h.connected}/${h.total}`)
+        el("span", { class: `pill pill-${hiveTone(h.connected, h.total)} mono`, title: `${h.connected} of ${h.total} relays connected` }, `${h.connected}/${h.total}`)
       );
       for (const [k, v] of Object.entries(h.issues || {})) {
         linkWrap.appendChild(el("span", { class: "pill pill-red" }, `${k}×${v}`));
@@ -756,7 +824,7 @@
     }
     const hr = ((nr.token_saver || {}).headroom) || {};
     if (hr.enabled && !hr.healthy) {
-      items.push({ tone: "amber", text: "Headroom compression service down", action: () => setTab("models") });
+      items.push({ tone: "red", text: "Headroom compression service down", action: () => setTab("models") });
     }
     if (snap.prs && snap.prs.error) {
       items.push({ tone: "red", text: `GitHub PR fetch failed: ${snap.prs.error}`, action: () => setTab("prs") });
@@ -770,14 +838,14 @@
       items.push({ tone: "amber", text: `24h task success ${wd24.task_rate}% — ${wd24.tasks_fail} failures`, action: () => { setTab("work"); setTaskFilter("failure"); } });
     }
     const gen = Date.parse(snap.generated_at || "");
-    const staleThreshold = Math.max(90, (snap.poll_interval_seconds || 15) * 4);
-    if (!Number.isNaN(gen) && (Date.now() - gen) / 1000 > staleThreshold) {
+    if (!Number.isNaN(gen) && (Date.now() - gen) / 1000 > staleThresholdSec(snap)) {
       items.push({ tone: "red", text: `Snapshot stale — last collector update ${formatAgo(snap.generated_at)}`, action: null });
     }
 
     const list = $("attention-list");
     list.replaceChildren();
     $("attention-badge").textContent = String(items.length);
+    $("attention-badge").className = items.length ? "count-badge badge-alert" : "count-badge";
     if (!items.length) {
       $("attention-summary").textContent = "Nothing needs review";
       list.appendChild(el("div", { class: "attention-item tone-green" },
@@ -824,45 +892,68 @@
     }
     const winLabel = state.window === "all" ? "last 30 days of retained history" : state.window;
     $("spark-summary").textContent = all.length ? `${totOk} ok · ${totFail} fail · ${winLabel}` : "";
-    if (!all.length) {
-      wrap.appendChild(el("p", { class: "empty-cell" }, "No tasks in selected window"));
-      wrap.setAttribute("aria-label", "Task throughput: no tasks in selected window");
+    wrap.removeAttribute("aria-label");
+    if (!all.length || totOk + totFail === 0) {
+      wrap.appendChild(el("p", { class: "empty-cell" }, all.length ? "No tasks in the retained buckets for this window." : "No tasks in selected window."));
       return;
     }
     const W = 640;
     const H = 110;
     const base = 96;
     const maxV = Math.max(1, ...ok.map((v, i) => v + fail[i]));
+    const peakIdx = ok.reduce((bi, _v, i) => (ok[i] + fail[i] > ok[bi] + fail[bi] ? i : bi), 0);
     const barW = W / nBuckets;
+    const bucketLabel = (i) => fmtBucket(new Date(start + i * bucketMs).toISOString(), hourly);
     const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
-    svg.appendChild(svgEl("line", { x1: 0, y1: base, x2: W, y2: base, stroke: "#334563", "stroke-width": 1 }));
+    const defs = svgEl("defs");
+    const pat = svgEl("pattern", { id: "hatchFail", width: 6, height: 6, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" });
+    pat.appendChild(svgEl("rect", { width: 6, height: 6, style: "fill:var(--red)" }));
+    pat.appendChild(svgEl("line", { x1: 0, y1: 0, x2: 0, y2: 6, style: "stroke:var(--bg-canvas)", "stroke-width": 2 }));
+    defs.appendChild(pat);
+    svg.appendChild(defs);
+    svg.appendChild(svgEl("line", { x1: 0, y1: base, x2: W, y2: base, style: "stroke:var(--border-strong)", "stroke-width": 1 }));
     for (let i = 0; i < nBuckets; i++) {
       const okH = (ok[i] / maxV) * 84;
       const failH = (fail[i] / maxV) * 84;
       const x = (i * barW + 1).toFixed(1);
       const w = Math.max(1, barW - 2).toFixed(1);
-      const label = `${new Date(start + i * bucketMs).toISOString().slice(0, hourly ? 13 : 10)}: ${ok[i]} ok, ${fail[i]} fail`;
-      const rect = (attrs) => { const r = svgEl("rect", attrs); r.appendChild(svgEl("title", {}, label)); return r; };
-      if (ok[i]) svg.appendChild(rect({ x, y: (base - okH).toFixed(1), width: w, height: okH.toFixed(1), fill: "#3fb950" }));
-      if (fail[i]) svg.appendChild(rect({ x, y: (base - okH - failH).toFixed(1), width: w, height: failH.toFixed(1), fill: "#f85149" }));
+      if (ok[i]) {
+        const r = svgEl("rect", { x, y: (base - okH).toFixed(1), width: w, height: okH.toFixed(1), style: "fill:var(--green)" });
+        r.appendChild(svgEl("title", {}, `${bucketLabel(i)}: ${ok[i]} ok`));
+        svg.appendChild(r);
+      }
+      if (fail[i]) {
+        const r = svgEl("rect", { x, y: (base - okH - failH).toFixed(1), width: w, height: failH.toFixed(1), fill: "url(#hatchFail)" });
+        r.appendChild(svgEl("title", {}, `${bucketLabel(i)}: ${fail[i]} fail (hatched)`));
+        svg.appendChild(r);
+      }
     }
-    const summary = `Task throughput (${winLabel}): ${totOk} successes, ${totFail} failures in ${nBuckets} buckets`;
-    const svgWrap = el("div", { role: "img", "aria-label": summary, "aria-describedby": "spark-data" });
+    const rate = totOk + totFail > 0 ? Math.round((totOk / (totOk + totFail)) * 100) : null;
+    const halfN = Math.floor(nBuckets / 2);
+    const firstHalf = ok.slice(0, halfN).reduce((a, v, i) => a + v + fail[i], 0);
+    const secondHalf = ok.slice(halfN).reduce((a, v, i) => a + v + fail[halfN + i], 0);
+    const trend = firstHalf === 0 ? "steady" : secondHalf > firstHalf * 1.1 ? "rising" : secondHalf < firstHalf * 0.9 ? "falling" : "steady";
+    const summary = `Task throughput (${winLabel}, ${bucketLabel(0)} to ${bucketLabel(nBuckets - 1)} local): ${totOk} ok, ${totFail} fail${rate !== null ? ` (${rate}% success)` : ""}. Peak ${ok[peakIdx] + fail[peakIdx]} at ${bucketLabel(peakIdx)}. Trend ${trend} vs first half.`;
+    const svgWrap = el("div", { role: "img", "aria-label": summary, "aria-describedby": "spark-data spark-legend" });
     svgWrap.appendChild(svg);
     wrap.appendChild(svgWrap);
-    const srTable = el("table", { id: "spark-data", class: "visually-hidden" },
-      el("caption", {}, summary),
-      el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Bucket"), el("th", { scope: "col" }, "OK"), el("th", { scope: "col" }, "Fail"))),
-      el("tbody", {}, ...Array.from({ length: nBuckets }, (_, i) =>
-        el("tr", {},
-          el("td", {}, new Date(start + i * bucketMs).toISOString().slice(0, hourly ? 13 : 10)),
-          el("td", {}, String(ok[i])),
-          el("td", {}, String(fail[i]))))));
-    wrap.appendChild(srTable);
-    wrap.appendChild(el("div", { class: "meta-text", "aria-hidden": "true" },
-      el("span", { style: "color:var(--green)" }, "● ok"),
-      "  ",
-      el("span", { style: "color:var(--red)" }, "● fail"),
+    wrap.appendChild(el("div", { class: "chart-axis", "aria-hidden": "true" },
+      el("span", {}, bucketLabel(0)),
+      el("span", {}, `peak ${ok[peakIdx] + fail[peakIdx]} per ${hourly ? "hour" : "day"}`),
+      el("span", {}, bucketLabel(nBuckets - 1))));
+    wrap.appendChild(el("details", { class: "chart-data", id: "spark-data" },
+      el("summary", {}, "Data table (exact counts)"),
+      el("table", {},
+        el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Bucket"), el("th", { scope: "col" }, "OK"), el("th", { scope: "col" }, "Fail"))),
+        el("tbody", {}, ...Array.from({ length: nBuckets }, (_, i) =>
+          el("tr", {},
+            el("td", {}, bucketLabel(i)),
+            el("td", {}, String(ok[i])),
+            el("td", {}, String(fail[i]))))))));
+    wrap.appendChild(el("div", { class: "meta-text", id: "spark-legend" },
+      el("span", { style: "color:var(--green)" }, "■ successes (bottom)"),
+      " · ",
+      el("span", { style: "color:var(--red)" }, "▨ failures, hatched (top)"),
       hourly ? " — per hour" : " — per day"));
   }
 
@@ -879,11 +970,12 @@
     }
     for (const t of list) {
       const refNode = t.url
-        ? el("a", { href: t.url, "data-fkey": `task:${t.url}`, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, t.ref)
+        ? el("a", { href: t.url, "data-fkey": `recent-task:${t.url}`, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, t.ref, el("span", { class: "visually-hidden" }, "(opens in new tab)"))
         : el("span", { class: "mono", style: "font-size:12px" }, t.ref || "—");
       box.appendChild(el("div", { class: "simple-item" },
         el("span", { class: isFail ? "pill pill-red" : "pill pill-green" }, outcome),
         refNode,
+        formatModelBadge(t.primary_model, t.models, t.model_attribution, t.model_scope),
         el("span", { class: "meta-text mono" }, t.relay || ""),
         el("span", { class: "meta-text" }, formatAgo(t.ended_at)),
         state.newTaskKeys.has(taskKey(t)) ? el("span", { class: "pill pill-sky pill-new" }, "new") : null));
@@ -953,7 +1045,7 @@
   function ghStatusTone(code) {
     switch (code) {
       case "pr_open": return "green";
-      case "pr_draft": return "amber";
+      case "pr_draft": return "sky";
       case "pr_merged": return "violet";
       case "pr_closed": return "red";
       case "pr_updated": return "sky";
@@ -1043,7 +1135,7 @@
           const shortTitle = (pr.title || "").slice(0, 36);
           const tone = pr.state === "merged" ? "violet" : pr.state === "draft" ? "amber" : pr.state === "closed" ? "red" : "green";
           line.appendChild(
-            el("a", { href: pr.url, target: "_blank", rel: "noopener noreferrer", class: `pill pill-${tone} mono`, style: "font-size:11px" },
+            el("a", { href: pr.url, "data-fkey": `byrepo-pr:${pr.url}`, target: "_blank", rel: "noopener noreferrer", class: `pill pill-${tone} mono`, style: "font-size:11px" },
               `#${pr.number} ${shortTitle}`)
           );
           mdParts.push(`[#${pr.number} ${shortTitle}](${pr.url})`);
@@ -1058,7 +1150,7 @@
         g.updates.forEach((u, idx) => {
           if (idx > 0) line.appendChild(document.createTextNode("·"));
           line.appendChild(
-            el("a", { href: u.url, target: "_blank", rel: "noopener noreferrer", class: "mono" }, `#${u.number}`)
+            el("a", { href: u.url, "data-fkey": `byrepo-task:${u.url}`, target: "_blank", rel: "noopener noreferrer", class: "mono" }, `#${u.number}`)
           );
           mdParts.push(`[#${u.number}](${u.url})`);
         });
@@ -1072,7 +1164,7 @@
         g.prComments.forEach((c, idx) => {
           if (idx > 0) line.appendChild(document.createTextNode("·"));
           line.appendChild(
-            el("a", { href: c.url, target: "_blank", rel: "noopener noreferrer", class: "mono" }, `#${c.number}`)
+            el("a", { href: c.url, "data-fkey": `byrepo-task:${c.url}`, target: "_blank", rel: "noopener noreferrer", class: "mono" }, `#${c.number}`)
           );
           mdParts.push(`[#${c.number}](${c.url})`);
         });
@@ -1086,7 +1178,7 @@
         g.issueComments.forEach((c, idx) => {
           if (idx > 0) line.appendChild(document.createTextNode("·"));
           line.appendChild(
-            el("a", { href: c.url, target: "_blank", rel: "noopener noreferrer", class: "mono" }, `#${c.number}`)
+            el("a", { href: c.url, "data-fkey": `byrepo-task:${c.url}`, target: "_blank", rel: "noopener noreferrer", class: "mono" }, `#${c.number}`)
           );
           mdParts.push(`[#${c.number}](${c.url})`);
         });
@@ -1129,9 +1221,9 @@
       return true;
     });
 
-    $("detailed-tasks-badge").textContent = `${list.length}/${raw.length}`;
+    $("detailed-tasks-badge").textContent = `${list.length} of ${raw.length}`;
     if (!list.length) {
-      tbody.appendChild(el("tr", {}, el("td", { colspan: 9, class: "empty-cell" }, "No matching tasks in selected window")));
+      tbody.appendChild(el("tr", {}, el("td", { colspan: 9, class: "empty-cell" }, raw.length ? ((q || state.taskFilter !== "all") ? "No tasks match search/filters in this window." : "No tasks in this window.") : "No completed tasks recorded yet.")));
       return;
     }
 
@@ -1143,10 +1235,10 @@
       const provider = t.primary_model && t.primary_model.includes("/")
         ? t.primary_model.split("/", 1)[0]
         : "—";
-      const provTone = provider === "nvidia" ? "green" : provider === "openrouter" ? "sky" : "muted";
+      const provTone = "muted";
       const links = el("div", { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap" });
       if (t.url) {
-        links.appendChild(el("a", { href: t.url, "data-fkey": `task:${t.url}`, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, t.ref));
+        links.appendChild(el("a", { href: t.url, "data-fkey": `detailed-task:${t.url}`, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, t.ref, el("span", { class: "visually-hidden" }, "(opens in new tab)")));
       } else {
         links.appendChild(el("span", { class: "mono", style: "font-size:12px" }, t.ref || "—"));
       }
@@ -1154,7 +1246,7 @@
         links.appendChild(
           el("a", {
             href: t.pr_url,
-            "data-fkey": `pr:${t.pr_url}`,
+            "data-fkey": `detailed-pr:${t.pr_url}`,
             target: "_blank",
             rel: "noopener noreferrer",
             class: `pill pill-${ghTone} mono`,
@@ -1167,14 +1259,14 @@
       }
       tbody.appendChild(
         el("tr", {},
-          el("td", { class: "meta-text mono", style: "white-space:nowrap", title: t.ended_at || "" }, formatAgo(t.ended_at)),
+          el("td", { class: "meta-text mono", style: "white-space:nowrap" }, el("time", { datetime: t.ended_at || "", title: t.ended_at || "" }, formatAgo(t.ended_at))),
           el("td", { class: "mono col-optional", style: "white-space:nowrap;font-size:12px;color:var(--text-secondary)" }, formatDuration(t.duration_sec)),
           el("td", {}, el("span", { class: `pill pill-${ghTone}` }, ghLabel)),
           el("td", { class: "col-optional" }, el("span", { class: `pill pill-${kindTone} mono`, style: "font-size:11px" }, t.kind || "issue")),
           el("td", { class: "mono", style: "font-size:12px;color:var(--sky);white-space:nowrap" }, t.relay || "—"),
           el("td", { class: "col-optional" }, el("span", { class: `pill pill-${provTone} mono`, style: "font-size:11px" }, provider)),
-          el("td", {}, formatModelBadge(t.primary_model, t.models, t.model_attribution)),
-          el("td", { class: "num mono col-optional", style: "font-size:12px", title: t.model_attribution === "window" ? "Shared-pool calls during this task window (not relay-exclusive)" : "" }, t.llm_calls ? (t.model_attribution === "window" ? `~${formatCompact(t.llm_calls)}` : String(t.llm_calls)) : "—"),
+          el("td", {}, formatModelBadge(t.primary_model, t.models, t.model_attribution, t.model_scope)),
+          el("td", { class: "num mono col-optional", style: "font-size:12px", title: (t.model_attribution === "window" || t.model_scope === "window") ? "Shared-pool calls during this task window (not relay-exclusive)" : "" }, t.llm_calls ? ((t.model_attribution === "window" || t.model_scope === "window") ? `~${formatCompact(t.llm_calls)}` : String(t.llm_calls)) : "—"),
           el("td", {}, links)
         )
       );
@@ -1200,8 +1292,9 @@
     memo("hives", [snap.hives], () => renderHives(snap));
     memo("detailed", [snap.tasks, snap.prs, snap.github_comments, state.window, state.taskFilter, state.taskSearch, state.taskView, [...state.newTaskKeys].sort().join(",")], () => renderDetailedTasks(snap));
     if (activeKey && document.activeElement === document.body) {
-      const restored = document.querySelector(`[data-fkey="${CSS.escape(activeKey)}"]`);
-      if (restored) restored.focus();
+      for (const cand of document.querySelectorAll(`[data-fkey="${CSS.escape(activeKey)}"]`)) {
+        if (cand.getClientRects().length) { cand.focus(); break; }
+      }
     }
   }
 
@@ -1227,14 +1320,12 @@
     const items = paletteItems();
     state.paletteItems = items;
     if (state.paletteIndex >= items.length) state.paletteIndex = Math.max(0, items.length - 1);
-    if (!items.length) {
-      list.appendChild(el("p", { class: "empty-cell" }, "No matches"));
-      return;
-    }
+    $("palette-empty").hidden = items.length > 0;
+    $("palette-input").setAttribute("aria-activedescendant", items.length ? `palette-opt-${state.paletteIndex}` : "");
     items.forEach((item, i) => {
-      list.appendChild(el("button", {
-        type: "button", class: "palette-item", role: "option",
-        "aria-selected": String(i === state.paletteIndex), "data-fkey": `palette:${i}`,
+      list.appendChild(el("div", {
+        class: "palette-item", role: "option", id: `palette-opt-${i}`,
+        "aria-selected": String(i === state.paletteIndex),
         onclick: () => runPaletteItem(i),
       },
         el("span", { class: "mono", style: "font-size:12px" }, item.label),
@@ -1265,6 +1356,7 @@
       const bar = $("poll-progress-bar");
       if (!bar) return;
       if (state.paused) { bar.style.width = "100%"; bar.style.opacity = "0.35"; return; }
+      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { bar.style.width = state.lastFetchAt ? "100%" : "0%"; bar.style.opacity = "0.5"; return; }
       bar.style.opacity = "1";
       if (!state.lastFetchAt) { bar.style.width = "0%"; return; }
       const pct = Math.max(0, Math.min(100, 100 - ((Date.now() - state.lastFetchAt) / state.pollIntervalMs) * 100));
@@ -1306,10 +1398,12 @@
       } else {
         state.newTaskKeys = new Set(current.filter((k) => !state.seenTaskKeys.has(k)));
         for (const k of current) state.seenTaskKeys.add(k);
+        if (state.newTaskKeys.size) announce(`${state.newTaskKeys.size} new task${state.newTaskKeys.size === 1 ? "" : "s"} arrived`);
       }
       renderAll();
     } catch (err) {
-      errBanner.textContent = `Unable to refresh dashboard (${err.message}). Retrying automatically…`;
+      const msg = `Unable to refresh dashboard (${err.message}). Retrying automatically…`;
+      if (errBanner.textContent !== msg) errBanner.textContent = msg;
       errBanner.hidden = false;
     }
   }
@@ -1365,9 +1459,11 @@
     try {
       await navigator.clipboard.writeText(state.lastDigestMd);
       btn.textContent = "Copied!";
+      announce("Repo digest copied as Markdown");
       setTimeout(() => { btn.textContent = "Copy Markdown"; }, 1800);
     } catch {
       btn.textContent = "Copy failed";
+      announce("Copy failed");
       setTimeout(() => { btn.textContent = "Copy Markdown"; }, 1800);
     }
   });
@@ -1450,16 +1546,18 @@
     state.paletteIndex = 0;
     renderPalette();
   });
-  $("palette-dialog").addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown") { e.preventDefault(); state.paletteIndex++; renderPalette(); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); state.paletteIndex = Math.max(0, state.paletteIndex - 1); renderPalette(); }
+  $("palette-input").addEventListener("keydown", (e) => {
+    const n = (state.paletteItems || []).length;
+    if (!n) return;
+    if (e.key === "ArrowDown") { e.preventDefault(); state.paletteIndex = (state.paletteIndex + 1) % n; renderPalette(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); state.paletteIndex = (state.paletteIndex - 1 + n) % n; renderPalette(); }
     else if (e.key === "Enter") { e.preventDefault(); runPaletteItem(state.paletteIndex); }
   });
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       openPalette();
-    } else if (e.key === "/" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+    } else if (e.key === "/" && !/INPUT|TEXTAREA|SELECT|BUTTON/.test(document.activeElement.tagName) && !document.activeElement.isContentEditable) {
       const map = { fleet: "relay-search", work: "task-search", models: "model-search" };
       const target = map[state.tab] ? $(map[state.tab]) : null;
       e.preventDefault();
@@ -1469,6 +1567,9 @@
   $("model-search").addEventListener("input", (e) => {
     state.modelSearch = e.target.value;
     renderAll();
+    const rows = $("nr-models-body").querySelectorAll("tr");
+    const n = rows.length && rows[0].querySelector(".empty-cell") ? 0 : rows.length;
+    announce(`${n} model${n === 1 ? "" : "s"} shown`, 300);
   });
   for (const attr of ["chart-metric", "chart-gran"]) {
     document.querySelectorAll(`[data-${attr}]`).forEach((btn) => {

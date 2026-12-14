@@ -269,6 +269,7 @@ def normalize_relay(raw: dict[str, Any]) -> dict[str, Any]:
             "repo": repo,
             "issue": issue,
             "started_at": task.get("started_at"),
+            "resolved_model": task.get("resolved_model") or None,
             "url": f"https://github.com/{repo}/issues/{issue}" if repo and issue else None,
         }
     elif status.get("cli_reason"):
@@ -440,23 +441,26 @@ def attribute_task_models(
     ended_at: str | None = None,
     fallback_model: str = "",
     index: dict[str, Any] | None = None,
+    resolved_model: str = "",
 ) -> dict[str, Any]:
     """Resolve actual upstream 9Router model(s) used during a relay task window.
 
     usage_rows must be sorted by unix timestamp ascending:
       (ts_unix, full_model_id, api_key, total_tokens)
-    If relay_name has a dedicated 9Router API key in key_to_relay, attribution is
-    'exact' (only calls made by that relay's key). Otherwise, falls back to
-    'window' correlation across the shared pool during [started_at, ended_at].
+    Precedence: hub/relay-reported resolved_model ('resolved') > dedicated
+    per-relay key ('exact') > shared-pool window ('window'). In window mode the
+    primary is the declared alias (fallback_model, e.g. the combo name), never
+    the pool's top model — ranked pool models stay in `models` as pool context.
     """
     start_dt = parse_iso_utc(started_at)
     if start_dt is None or not usage_rows:
         return {
-            "primary_model": fallback_model or None,
-            "models": [],
-            "attribution": "alias" if fallback_model else "none",
+            "primary_model": resolved_model or fallback_model or None,
+            "models": [{"id": resolved_model, "calls": 0, "tokens": 0}] if resolved_model else [],
+            "attribution": "resolved" if resolved_model else ("alias" if fallback_model else "none"),
             "llm_calls": 0,
             "llm_tokens": 0,
+            "call_scope": "none",
         }
 
     end_dt = parse_iso_utc(ended_at) or dt.datetime.now(dt.timezone.utc)
@@ -484,23 +488,41 @@ def attribute_task_models(
 
     if not calls_by_model:
         return {
-            "primary_model": fallback_model or None,
-            "models": [],
-            "attribution": "alias" if fallback_model else "none",
+            "primary_model": resolved_model or fallback_model or None,
+            "models": [{"id": resolved_model, "calls": 0, "tokens": 0}] if resolved_model else [],
+            "attribution": "resolved" if resolved_model else ("alias" if fallback_model else "none"),
             "llm_calls": 0,
             "llm_tokens": 0,
+            "call_scope": "none",
         }
 
     ranked = [
         {"id": m, "calls": c, "tokens": tokens_by_model[m]}
         for m, c in calls_by_model.most_common(4)
     ]
+    if resolved_model:
+        models_out = ranked
+        if resolved_model not in {m["id"] for m in ranked}:
+            models_out = [
+                {"id": resolved_model, "calls": calls_by_model.get(resolved_model, 0), "tokens": tokens_by_model.get(resolved_model, 0)},
+                *ranked,
+            ]
+        return {
+            "primary_model": resolved_model,
+            "models": models_out,
+            "attribution": "resolved",
+            "llm_calls": sum(calls_by_model.values()),
+            "llm_tokens": sum(tokens_by_model.values()),
+            "call_scope": mode,
+        }
+
     return {
-        "primary_model": ranked[0]["id"],
+        "primary_model": fallback_model if (mode == "window" and fallback_model) else ranked[0]["id"],
         "models": ranked,
         "attribution": mode,
         "llm_calls": sum(calls_by_model.values()),
         "llm_tokens": sum(tokens_by_model.values()),
+        "call_scope": mode,
     }
 
 
@@ -542,6 +564,7 @@ def attribute_pr_models(
                 "primary_model": best_run.get("primary_model"),
                 "models": best_run.get("models") or [],
                 "attribution": best_run.get("model_attribution") or "task",
+                "call_scope": best_run.get("model_scope") or "",
                 "relay": best_run.get("relay"),
             }
 
@@ -559,10 +582,11 @@ def attribute_pr_models(
             "primary_model": attr["primary_model"],
             "models": attr["models"],
             "attribution": attr["attribution"],
+            "call_scope": attr.get("call_scope", ""),
             "relay": None,
         }
 
-    return {"primary_model": None, "models": [], "attribution": "none", "relay": None}
+    return {"primary_model": None, "models": [], "attribution": "none", "call_scope": "none", "relay": None}
 
 
 def compute_work_done(
@@ -1208,12 +1232,14 @@ class Collector:
                     None,
                     fallback_model=r.get("model") or "",
                     index=usage_index,
+                    resolved_model=str(r["task"].get("resolved_model") or ""),
                 )
                 r["task"]["primary_model"] = attr["primary_model"]
                 r["task"]["models"] = _slim_models(attr["models"])
                 r["task"]["model_attribution"] = attr["attribution"]
+                r["task"]["model_scope"] = attr.get("call_scope", "")
                 r["task"]["llm_calls"] = attr["llm_calls"]
-                if attr["primary_model"] and attr["attribution"] == "exact":
+                if attr["primary_model"] and attr["attribution"] in ("exact", "resolved"):
                     active_model_counts[attr["primary_model"]] += 1
 
         # Strip verbose per-relay subscriptions from response payload to keep JSON compact
@@ -1245,11 +1271,13 @@ class Collector:
                     d.get("ended_at"),
                     fallback_model=str(d.get("model") or ""),
                     index=usage_index,
+                    resolved_model=str(d.get("resolved_model") or ""),
                 )
                 pm = attr["primary_model"]
                 # Window attribution is shared-pool traffic, not this task's:
-                # only exact (per-relay key) counts tally per-model task stats.
-                if pm and attr["attribution"] == "exact":
+                # only exact (per-relay key) and resolved (hub-reported) counts
+                # tally per-model task stats.
+                if pm and attr["attribution"] in ("exact", "resolved"):
                     if outcome == "success":
                         model_task_ok[pm] += 1
                     elif outcome == "failure":
@@ -1271,6 +1299,7 @@ class Collector:
                         "primary_model": pm,
                         "models": _slim_models(attr["models"]),
                         "model_attribution": attr["attribution"],
+                        "model_scope": attr.get("call_scope", ""),
                         "llm_calls": attr["llm_calls"],
                         "_sort": ended_dt or dt.datetime.min.replace(tzinfo=dt.timezone.utc),
                     }
@@ -1288,9 +1317,10 @@ class Collector:
             pr_copy["primary_model"] = pr_attr["primary_model"]
             pr_copy["models"] = _slim_models(pr_attr["models"])
             pr_copy["model_attribution"] = pr_attr["attribution"]
+            pr_copy["model_scope"] = pr_attr.get("call_scope", "")
             if pr_attr["relay"]:
                 pr_copy["relay"] = pr_attr["relay"]
-            if pr_attr["primary_model"] and pr_attr["attribution"] == "exact":
+            if pr_attr["primary_model"] and pr_attr["attribution"] in ("exact", "resolved"):
                 model_prs_total[pr_attr["primary_model"]] += 1
             enriched_prs.append(pr_copy)
         prs = enriched_prs

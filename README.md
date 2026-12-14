@@ -4,16 +4,16 @@ Real-time, read-only monitoring dashboard for **Hive Contributor** agent fleets 
 
 ## Features
 
-- **Attention-first Overview**: KPIs, a Needs Attention strip (error relays, disconnected hives, gateway/Headroom down, labelled PRs, failure spikes, stale snapshot), an hourly throughput sparkline (OK/failure buckets derived from `tasks.all`), and recent failures + recent successes above the fold — the first screen answers "does anything need me?"
+- **Attention-first Overview**: KPIs, a Needs Attention strip (error relays, disconnected hives, gateway/Headroom down, labelled PRs, failure spikes, stale snapshot), an hourly throughput sparkline (OK/failure buckets derived from `tasks.all`), and recent failures + recent successes (per-item model badges) above the fold — the first screen answers "does anything need me?"
 - **Tabbed views**: Overview, Fleet, Work, PRs, and Models & Cost, with one global task window (24h / 7d / 30d / all) and shareable `#tab=<tab>&window=<window>` URLs. Fleet keeps relay search, state filter pills (`All`, `Working`, `Waiting`, `Error`), active issue links, subagent counts, `tmux attach` inspection, and the hives readiness matrix (`connected N/M`, `discovery-unavailable`).
 - **DB-backed per-model usage**: `ninerouter.model_usage` rows (`{id, provider, requests_24h, requests_1h, tokens_24h, est_cost_24h, last_seen}`) come from the 9Router `usageHistory` table — real requests/tokens/cost per model. No success rate is fabricated from it: `usageHistory` logs successful calls only, so there is no honest denominator.
-- **Honest model attribution**: per-task/PR model tallies count `exact` attributions only. Shared-pool window counts are labelled `~` with a `pool` pill — they are pool-wide activity during the task window, not that task's own calls.
+- **Honest model attribution**: precedence is `resolved` (hub/relay-reported) > `exact` (per-relay key) > `window` (shared pool); per-task/PR tallies count `exact`/`resolved` only. In `window` mode `primary_model` is the declared combo alias (e.g. `9router/hive-free`), never the pool top model — ranked pool models stay in `models[]` labelled `~ pool` (pool-wide activity during the window, not that task's own calls). `resolved` is ready but unused today: the hub returns `model_source=unknown` for this fleet and relay activity carries only the combo alias.
 - **ETag polling & cached snapshot**: the background collector caches the snapshot; `/api/snapshot` serves the cached copy with an `ETag`, and clients sending `If-None-Match` get a `304` on unchanged polls (no re-render).
 - **Zero-dependency Python 3.12 backend**: stdlib only, vanilla JS, no build step, strict CSP & security headers, read-only by design.
 
 ### Per-relay 9Router keys (exact attribution)
 
-Create one API key per relay in 9Router, named exactly like its container (e.g. `hive-omp-relay-1`), and use that key in that relay. When a key's name equals the relay name, attribution for that relay switches from shared-pool window to `exact`, and its calls start tallying per-model task/PR stats. Until then, every relay shares the pool key, counts are pool totals, and the UI labels them `~ pool`.
+Create one API key per relay in 9Router, named exactly like its container (e.g. `hive-omp-relay-1`), and use that key in that relay. When a key's name equals the relay name, attribution for that relay switches from shared-pool window to `exact`, and its calls start tallying per-model task/PR stats. Until then, every relay shares the pool key: `primary_model` is the declared combo alias and `models[]` shows pool-wide activity labelled `~ pool`.
 
 ## Snapshot API (`/api/snapshot`)
 
@@ -25,6 +25,8 @@ Create one API key per relay in 9Router, named exactly like its container (e.g. 
 - task `started_at` — entries in `tasks.all` no longer carry it (use `ended_at` / `duration_sec`).
 
 New: `ninerouter.model_usage` — per-model `{id, provider, requests_24h, requests_1h, tokens_24h, est_cost_24h, last_seen}` rows aggregated from `usageHistory` (combo-scoped when the combo's models are known).
+
+Attribution semantics on tasks/PRs (`attribution`, `primary_model`, `models[]`): precedence is `resolved` (hub/relay-reported `resolved_model`) > `exact` (per-relay key) > `window` (shared pool). In `window` mode `primary_model` is now the declared alias/combo, never the pool top model; ranked pool models remain in `models[]` as `pool` context. `resolved` is ready but unused today — the hub fleet API returns `model_source=unknown` for this fleet.
 
 ## Security Model (Cloudflare Tunnel + Access)
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light dark">
   <title>Hive Watch — Fleet &amp; 9Router Monitor</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -13,8 +13,9 @@
   <header class="topbar">
     <div class="topbar-left">
       <div class="brand">
-        <span class="brand-dot" id="global-dot" aria-hidden="true"></span>
+        <span class="brand-dot" id="global-dot" aria-hidden="true" title="Overall status dot — see status pill"></span>
         <h1 id="dashboard-title">Hive Watch</h1>
+        <span class="pill pill-muted" id="global-status">Connecting…</span>
       </div>
       <span class="pill pill-muted mono" id="collect-meta">Connecting…</span>
     </div>
@@ -26,7 +27,7 @@
         <button type="button" class="chip" data-window="all" aria-pressed="false">All</button>
       </div>
       <span class="meta-text" id="updated-at">Updated —</span>
-      <button type="button" class="btn btn-secondary" id="palette-btn">Search <span class="meta-text">Ctrl+K</span></button>
+      <button type="button" class="btn btn-secondary" id="palette-btn">Search <span class="meta-text">Ctrl+K /</span></button>
       <button type="button" class="btn btn-secondary" id="pause-btn" aria-pressed="false">Pause</button>
       <button type="button" class="btn btn-primary" id="refresh-btn">Refresh</button>
     </div>
@@ -51,7 +52,7 @@
     <section data-panel="overview" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
       <div class="kpi-grid" role="group" aria-label="Fleet summary metrics">
         <article class="kpi-card">
-          <span class="kpi-label">Active Relays</span>
+          <span class="kpi-label">Active Relays <span class="info-icon" tabindex="0" role="img" title="Contributor relay containers reporting to Hive Watch. Working = a task is assigned right now." aria-label="About Active Relays: contributor relay containers reporting to Hive Watch. Working means a task is assigned right now."><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="8" r="1.2" fill="currentColor"/></svg></span></span>
           <div class="kpi-value-row">
             <span class="kpi-value" id="kpi-relays">—</span>
             <span class="pill pill-green" id="kpi-working">— working</span>
@@ -60,7 +61,7 @@
         </article>
 
         <article class="kpi-card">
-          <span class="kpi-label">9Router Gateway</span>
+          <span class="kpi-label">9Router Gateway <span class="info-icon" tabindex="0" role="img" title="Local LLM gateway serving the hive-free combo pool. Requests = calls in its usage history (successful completions only)." aria-label="About 9Router Gateway: local LLM gateway serving the hive-free combo pool. Requests are calls logged in its usage history, successful completions only."><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="8" r="1.2" fill="currentColor"/></svg></span></span>
           <div class="kpi-value-row">
             <span class="kpi-value" id="kpi-9r-status">—</span>
             <span class="pill pill-sky" id="kpi-9r-rate">—</span>
@@ -69,7 +70,7 @@
         </article>
 
         <article class="kpi-card">
-          <span class="kpi-label">Connected Hives</span>
+          <span class="kpi-label">Connected Hives <span class="info-icon" tabindex="0" role="img" title="Distinct Hive hubs relays subscribe to. Full = every subscribed relay is connected to that hive." aria-label="About Connected Hives: distinct Hive hubs relays subscribe to. Full means every subscribed relay is connected to that hive."><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="8" r="1.2" fill="currentColor"/></svg></span></span>
           <div class="kpi-value-row">
             <span class="kpi-value" id="kpi-hives">—</span>
             <span class="pill pill-green" id="kpi-hives-health">—</span>
@@ -78,7 +79,7 @@
         </article>
 
         <article class="kpi-card">
-          <span class="kpi-label" id="kpi-prs-label">Work Done (24h)</span>
+          <span class="kpi-label" id="kpi-prs-label">Work Done (24h) <span class="info-icon" tabindex="0" role="img" title="Completed relay tasks and Hive PRs in the topbar window. Task rate: green ≥75%, amber 50–74%, red &lt;50%." aria-label="About Work Done: completed relay tasks and Hive PRs in the selected window. Task rate green at or above 75 percent, amber 50 to 74, red below 50."><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="8" r="1.2" fill="currentColor"/></svg></span></span>
           <div class="kpi-value-row">
             <span class="kpi-value" id="kpi-prs">—</span>
             <span class="pill pill-amber" id="kpi-tasks-ratio">—</span>
@@ -98,7 +99,7 @@
         <div id="attention-list" class="attention-list">
           <p class="empty-cell">Loading…</p>
         </div>
-        <div id="sources-row" class="nr-meta-row" aria-label="Collector source health"></div>
+        <div id="sources-row" class="nr-meta-row" role="group" aria-label="Collector source health"></div>
       </section>
 
         <section class="card" aria-labelledby="h-throughput">
@@ -162,7 +163,7 @@
             <input id="relay-search" type="search" class="search-input" placeholder="Search relay name, repo, or issue…">
           </div>
 
-          <div class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="relays-table-caption">
+          <div class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="h-relays">
             <table class="data-table">
               <caption id="relays-table-caption" class="visually-hidden">Contributor relay containers</caption>
               <thead>
@@ -186,7 +187,7 @@
               <h2 id="h-hives">Hives &amp; Queues</h2>
             </div>
           </div>
-          <div id="panel-hives" class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="hives-table-caption">
+          <div id="panel-hives" class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="h-hives">
             <table class="data-table">
               <caption id="hives-table-caption" class="visually-hidden">Subscribed hives and queue status</caption>
               <thead>
@@ -216,7 +217,7 @@
           </div>
         </div>
 
-        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="work-done-caption">
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="h-work-done">
           <table class="data-table">
             <caption id="work-done-caption" class="visually-hidden">Work done over 24 hours, 7 days, 30 days, and all time</caption>
             <thead>
@@ -265,7 +266,7 @@
           <input id="task-search" type="search" class="search-input" placeholder="Search tasks by repo, issue #, PR, relay, model, status, or hive…">
         </div>
 
-        <div id="detailed-tasks-table-wrap" class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="detailed-tasks-caption">
+        <div id="detailed-tasks-table-wrap" class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="h-detailed-tasks">
           <table class="data-table">
             <caption id="detailed-tasks-caption" class="visually-hidden">Detailed list of completed relay tasks</caption>
             <thead>
@@ -329,7 +330,7 @@
         </div>
         <div class="usage-grid">
           <article class="usage-tile">
-            <span class="usage-label">Total Requests</span>
+            <span class="usage-label">Total Requests <span class="info-icon" tabindex="0" role="img" title="Calls logged by 9Router in the window (successful completions only; failover attempts are not recorded there)." aria-label="About Total Requests: calls logged by 9Router in the window, successful completions only."><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="8" r="1.2" fill="currentColor"/></svg></span></span>
             <span class="usage-num mono" id="u-requests">—</span>
             <span class="usage-note" id="u-req-note"></span>
           </article>
@@ -339,7 +340,7 @@
             <span class="usage-note" id="u-in-note"></span>
           </article>
           <article class="usage-tile">
-            <span class="usage-label">Cached Tokens</span>
+            <span class="usage-label">Cached Tokens <span class="info-icon" tabindex="0" role="img" title="Input tokens served from cache. Already included in Total Input Tokens." aria-label="About Cached Tokens: input tokens served from cache, already included in Total Input Tokens."><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="8" r="1.2" fill="currentColor"/></svg></span></span>
             <span class="usage-num mono u-blue" id="u-cached">—</span>
           </article>
           <article class="usage-tile">
@@ -352,7 +353,7 @@
             <span class="usage-note">Estimated, not actual billing</span>
           </article>
         </div>
-        <div class="token-mix" aria-label="Token mix">
+        <div class="token-mix" role="group" aria-label="Token mix">
           <div class="token-mix-bar" id="token-mix-bar"></div>
           <p class="meta-text" id="token-mix-legend">Token mix loads with usage data.</p>
         </div>
@@ -396,18 +397,19 @@
           <input id="model-search" type="search" class="search-input" placeholder="Search model or provider…">
         </div>
         <div class="nr-meta-row" id="nr-meta-row"></div>
+        <p class="meta-text">RTK compresses tool output · Headroom compresses prompts · Caveman = terse output mode · Ponytail = minimal-code mode.</p>
 
-        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="nr-table-caption">
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="h-9router">
           <table class="data-table">
             <caption id="nr-table-caption" class="visually-hidden">9Router per-model logged requests and cost, last 24 hours</caption>
             <thead>
               <tr>
                 <th scope="col">Model</th>
                 <th scope="col" class="col-optional">Provider</th>
-                <th scope="col" class="num" aria-sort="descending"><button type="button" class="sort-btn" data-sort="req24">Req 24h ↓</button></th>
+                <th scope="col" class="num" aria-sort="descending"><button type="button" class="sort-btn" data-sort="req24" aria-label="Sort by requests in last 24 hours">Req 24h <span aria-hidden="true">↓</span></button></th>
                 <th scope="col" class="num col-optional">Req 1h</th>
-                <th scope="col" class="num col-optional"><button type="button" class="sort-btn" data-sort="tokens">Tokens 24h</button></th>
-                <th scope="col" class="num col-optional"><button type="button" class="sort-btn" data-sort="cost">Cost 24h</button></th>
+                <th scope="col" class="num col-optional"><button type="button" class="sort-btn" data-sort="tokens" aria-label="Sort by tokens in last 24 hours">Tokens 24h</button></th>
+                <th scope="col" class="num col-optional"><button type="button" class="sort-btn" data-sort="cost" aria-label="Sort by estimated cost in last 24 hours">Cost 24h</button></th>
                 <th scope="col" class="num col-optional">Share</th>
                 <th scope="col">Tasks</th>
                 <th scope="col" class="num">PRs</th>
@@ -418,9 +420,34 @@
             </tbody>
           </table>
         </div>
-        <p class="meta-text">Requests = calls logged by 9Router usage history (successful completions). Failover attempts are not recorded there, so no success rate is shown. Task/PR counts tally exact per-relay-key attribution only.</p>
+        <p class="meta-text">Requests = calls logged by 9Router usage history (successful completions). Failover attempts are not recorded there, so no success rate is shown. Share = % of all logged 24h requests. Task/PR counts tally exact (or hub-resolved) per-relay attribution only.</p>
       </section>
     </section>
+    <details class="card legend-details" aria-label="Legend">
+      <summary>Legend — statuses, colors &amp; symbols</summary>
+      <dl class="legend-grid">
+        <dt><span class="pill pill-green">Operational</span></dt>
+        <dd>Healthy / working / successful. Color always pairs with text — nothing is color-only.</dd>
+        <dt><span class="pill pill-amber">Check</span></dt>
+        <dd>Action needed soon: partial connection, waiting with a reason, or a rate in the amber band.</dd>
+        <dt><span class="pill pill-red">Error</span></dt>
+        <dd>Failed, down, or unreachable.</dd>
+        <dt><span class="pill pill-muted">—</span></dt>
+        <dd>Neutral, inactive, skipped, or no data — never a failure by itself.</dd>
+        <dt>Task success rate</dt>
+        <dd>Green ≥75% · Amber 50–74% · Red &lt;50%. Needs Attention fires below 75% when at least 20 tasks completed in 24h.</dd>
+        <dt><span class="mono">~1.2K</span> and <span class="pill pill-amber mono">pool</span></dt>
+        <dd>Shared-pool estimate: 9Router pool-wide calls during that task’s window, not exclusive to the relay. “Resolved” means the relay/hub reported the exact upstream model.</dd>
+        <dt><span class="pill pill-sky pill-new">new</span></dt>
+        <dd>First appeared in the feed since this page loaded.</dd>
+        <dt>Token mix</dt>
+        <dd><span class="swatch" style="background:var(--sky)"></span>Cached · <span class="swatch" style="background:var(--violet)"></span>Input (uncached) · <span class="swatch" style="background:var(--green)"></span>Output — percentages of input + output tokens.</dd>
+        <dt>Charts</dt>
+        <dd>Task throughput: bottom segment = successes, hatched top segment = failures, per hour/day. Usage trend: one bar per hour/day; heading shows the total and change vs the previous period (▲ up / ▼ down). Expand “Data table” under any chart for exact values.</dd>
+        <dt>Source pills</dt>
+        <dd>Collector source health: ok = reporting, skipped = not configured, unavailable/down = failing, error = upstream returned an error.</dd>
+      </dl>
+    </details>
   </main>
 
   <dialog id="palette-dialog" class="modal" aria-labelledby="palette-title">
@@ -430,9 +457,10 @@
     </div>
     <div class="search-row">
       <label for="palette-input" class="visually-hidden">Jump to a view, relay, model, or action</label>
-      <input id="palette-input" type="search" class="search-input" placeholder="Jump to view, relay, model, action… (↑↓ + Enter)" autocomplete="off">
+      <input id="palette-input" type="search" class="search-input" placeholder="Jump to view, relay, model, action… (↑↓ + Enter)" autocomplete="off" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-activedescendant="palette-opt-0" aria-autocomplete="list">
     </div>
     <div id="palette-list" class="simple-list palette-list" role="listbox" aria-label="Quick nav results"></div>
+    <p id="palette-empty" class="empty-cell" hidden>No matches — try a relay name, model, or view.</p>
   </dialog>
 
   <dialog id="relay-dialog" class="modal" aria-labelledby="dialog-title">
