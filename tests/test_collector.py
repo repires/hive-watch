@@ -14,6 +14,7 @@ from app.collector import (
     natural_key,
     normalize_relay,
     parse_9router_logs,
+    resolve_task_github_status,
 )
 
 
@@ -105,14 +106,34 @@ class TestCollector(unittest.TestCase):
             [
                 {"ref": "a/b#1", "state": "open", "labels": ["stage/085-needs-decision"]},
                 {"ref": "a/b#2", "state": "open", "labels": ["enhancement"]},
+                {"ref": "a/b#5", "state": "draft", "draft": True, "labels": []},
                 {"ref": "a/b#3", "state": "merged", "labels": []},
                 {"ref": "a/b#4", "state": "closed", "labels": []},
             ]
         )
         self.assertEqual(len(groups["open_needs_attention"]), 1)
+        self.assertEqual(len(groups["open_draft"]), 1)
         self.assertEqual(len(groups["open_active"]), 1)
         self.assertEqual(len(groups["merged"]), 1)
         self.assertEqual(len(groups["closed"]), 1)
+
+    def test_resolve_task_github_status(self) -> None:
+        prs = [
+            {"repo": "repires/ohio", "ref": "repires/ohio#2", "url": "https://github.com/repires/ohio/pull/2", "state": "draft", "draft": True, "referenced_issues": [163], "created_at": "2026-12-14T02:01:00Z"},
+            {"repo": "repires/app", "ref": "repires/app#9", "url": "https://github.com/repires/app/pull/9", "state": "merged", "draft": False, "referenced_issues": [50], "created_at": "2026-12-14T03:01:00Z"},
+        ]
+        r_draft = resolve_task_github_status({"repo": "tuna-os/ohio", "number": 163, "kind": "issue", "outcome": "success", "ended_at": "2026-12-14T02:00:00Z"}, prs)
+        self.assertEqual(r_draft["gh_status"], "pr_draft")
+        self.assertEqual(r_draft["pr_ref"], "repires/ohio#2")
+
+        r_merged = resolve_task_github_status({"repo": "org/app", "number": 50, "kind": "issue", "outcome": "success", "ended_at": "2026-12-14T03:00:00Z"}, prs)
+        self.assertEqual(r_merged["gh_status"], "pr_merged")
+
+        r_comment = resolve_task_github_status({"repo": "org/other", "number": 1, "kind": "issue", "outcome": "success", "ended_at": "2026-12-14T03:00:00Z"}, prs)
+        self.assertEqual(r_comment["gh_status"], "comment")
+
+        r_cancel = resolve_task_github_status({"repo": "org/other", "number": 2, "kind": "issue", "outcome": "cancelled", "ended_at": "2026-12-14T03:00:00Z"}, prs)
+        self.assertEqual(r_cancel["gh_status"], "cancelled")
 
     def test_compute_work_done_windows(self) -> None:
         now = dt.datetime(2026, 12, 14, 4, 0, 0, tzinfo=dt.timezone.utc)

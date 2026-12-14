@@ -335,27 +335,96 @@ def classify_prs(prs: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """Group PRs into dashboard sections inspired by the Hive PR progress board."""
     groups: dict[str, list[dict[str, Any]]] = {
         "open_needs_attention": [],
+        "open_draft": [],
         "open_active": [],
         "merged": [],
         "closed": [],
     }
     for pr in prs:
         state = (pr.get("state") or "").lower()
+        is_draft = bool(pr.get("draft")) or state == "draft"
         labels = [str(lbl).lower() for lbl in pr.get("labels") or []]
-        if state == "open":
-            if any(
-                key in lbl
-                for lbl in labels
-                for key in ("changes-requested", "needs-decision", "blocked", "action-needed")
-            ):
-                groups["open_needs_attention"].append(pr)
-            else:
-                groups["open_active"].append(pr)
-        elif state == "merged":
+        if state == "merged":
             groups["merged"].append(pr)
-        else:
+        elif state == "closed":
             groups["closed"].append(pr)
+        elif is_draft:
+            groups["open_draft"].append(pr)
+        elif any(
+            key in lbl
+            for lbl in labels
+            for key in ("changes-requested", "needs-decision", "blocked", "action-needed")
+        ):
+            groups["open_needs_attention"].append(pr)
+        else:
+            groups["open_active"].append(pr)
     return groups
+
+
+def resolve_task_github_status(task: dict[str, Any], prs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Determine GitHub artifact type & state for a completed relay task.
+
+    Covers: pr_open, pr_draft, pr_merged, pr_closed, pr_updated, comment,
+    review, failure, cancelled.
+    """
+    outcome = (task.get("outcome") or "").lower()
+    kind = (task.get("kind") or "issue").lower()
+    t_repo = (task.get("repo") or "").lower()
+    t_repo_name = t_repo.split("/", 1)[-1] if "/" in t_repo else t_repo
+    t_num = task.get("number")
+    t_end = parse_iso_utc(task.get("ended_at"))
+
+    matched_pr = None
+    best_score = -1
+    for pr in prs:
+        p_repo = (pr.get("repo") or "").lower()
+        p_repo_name = p_repo.split("/", 1)[-1] if "/" in p_repo else p_repo
+        if p_repo != t_repo and p_repo_name != t_repo_name:
+            continue
+        score = 0
+        # Direct issue reference in PR body/title (e.g. "Fixes #163")
+        refs = pr.get("referenced_issues") or []
+        if t_num is not None and int(t_num) in refs:
+            score += 10
+        p_created = parse_iso_utc(pr.get("created_at"))
+        if t_end and p_created:
+            delta = (p_created - t_end).total_seconds()
+            if -300 <= delta <= 900:
+                score += 6
+            elif abs(delta) <= 3600:
+                score += 2
+        if score > best_score and score >= 6:
+            best_score = score
+            matched_pr = pr
+
+    if matched_pr is not None:
+        p_state = (matched_pr.get("state") or "open").lower()
+        if matched_pr.get("draft") or p_state == "draft":
+            gh_code, gh_label = "pr_draft", "PR Draft"
+        elif p_state == "merged":
+            gh_code, gh_label = "pr_merged", "PR Merged"
+        elif p_state == "closed":
+            gh_code, gh_label = "pr_closed", "PR Closed"
+        else:
+            gh_code, gh_label = "pr_open", "PR Open"
+        return {
+            "gh_status": gh_code,
+            "gh_label": gh_label,
+            "pr_ref": matched_pr.get("ref"),
+            "pr_url": matched_pr.get("url"),
+        }
+
+    if outcome == "cancelled":
+        return {"gh_status": "cancelled", "gh_label": "Cancelled", "pr_ref": None, "pr_url": None}
+    if outcome == "failure":
+        return {"gh_status": "failure", "gh_label": f"Failed ({kind})", "pr_ref": None, "pr_url": None}
+    if kind == "fix-pr":
+        return {"gh_status": "pr_updated", "gh_label": "PR Updated", "pr_ref": None, "pr_url": None}
+    if kind in ("review", "pr-review"):
+        return {"gh_status": "review", "gh_label": "PR Review", "pr_ref": None, "pr_url": None}
+    if kind in ("comment", "issue-comment", "triage"):
+        return {"gh_status": "comment", "gh_label": "Comment", "pr_ref": None, "pr_url": None}
+    return {"gh_status": "comment", "gh_label": "Issue Comment", "pr_ref": None, "pr_url": None}
 
 
 def attribute_task_models(
@@ -858,16 +927,29 @@ class Collector:
                 repo_url = it.get("repository_url") or ""
                 repo = "/".join(repo_url.rstrip("/").split("/")[-2:]) if repo_url else ""
                 pr_meta = it.get("pull_request") or {}
-                state = "merged" if pr_meta.get("merged_at") else (it.get("state") or "open")
+                is_draft = bool(it.get("draft"))
+                raw_state = (it.get("state") or "open").lower()
+                if pr_meta.get("merged_at"):
+                    state = "merged"
+                elif raw_state == "open" and is_draft:
+                    state = "draft"
+                else:
+                    state = raw_state
+                title = it.get("title") or ""
+                ref_nums = sorted(
+                    {int(m) for m in re.findall(r"#(\d+)", f"{title}\n{body}") if m.isdigit()}
+                )[:8]
                 items.append(
                     {
                         "repo": repo,
                         "number": it.get("number"),
                         "ref": f"{repo}#{it.get('number')}",
-                        "title": it.get("title") or "",
+                        "title": title,
                         "state": state,
+                        "draft": is_draft,
                         "url": it.get("html_url") or "",
                         "labels": [lbl.get("name", "") for lbl in it.get("labels") or [] if lbl.get("name")],
+                        "referenced_issues": ref_nums,
                         "created_at": it.get("created_at"),
                         "updated_at": it.get("updated_at"),
                     }
@@ -1010,6 +1092,10 @@ class Collector:
             mrow["task_rate"] = round((t_ok / t_tot) * 100, 1) if t_tot else None
             mrow["prs_total"] = model_prs_total.get(mid, 0)
             mrow["active_relays"] = active_model_counts.get(mid, 0)
+
+        # Attach GitHub artifact status (PR open/draft/merged/closed, comment, etc.) to each task
+        for r in runs:
+            r.update(resolve_task_github_status(r, prs))
 
         all_recent_tasks = runs[:500]
         successes = [r for r in runs if r["outcome"] == "success"][:20]

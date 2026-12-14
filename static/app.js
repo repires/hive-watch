@@ -425,6 +425,7 @@
     const groups = prs.groups || {};
     const sections = [
       { key: "open_needs_attention", label: "Needs Attention", tone: "amber", states: ["all", "open"] },
+      { key: "open_draft", label: "Draft PRs", tone: "amber", states: ["all", "open", "draft"] },
       { key: "open_active", label: "Open PRs", tone: "green", states: ["all", "open"] },
       { key: "merged", label: "Merged", tone: "violet", states: ["all", "merged"] },
       { key: "closed", label: "Closed", tone: "red", states: ["all", "closed"] },
@@ -434,7 +435,7 @@
     for (const sec of sections) {
       if (!sec.states.includes(state.prFilter)) continue;
       const items = (groups[sec.key] || []).filter((pr) => inSelectedWindow(pr.created_at));
-      if (!items.length && state.prFilter === "all" && sec.key === "open_needs_attention") continue;
+      if (!items.length && state.prFilter === "all" && (sec.key === "open_needs_attention" || sec.key === "open_draft")) continue;
       shown += items.length;
 
       const ul = el("ul", { class: "pr-list" });
@@ -555,6 +556,21 @@
     renderAll();
   }
 
+  function ghStatusTone(code) {
+    switch (code) {
+      case "pr_open": return "green";
+      case "pr_draft": return "amber";
+      case "pr_merged": return "violet";
+      case "pr_closed": return "red";
+      case "pr_updated": return "sky";
+      case "comment":
+      case "review": return "sky";
+      case "failure": return "red";
+      case "cancelled": return "muted";
+      default: return "muted";
+    }
+  }
+
   function renderDetailedTasks(snap) {
     const tbody = $("detailed-tasks-body");
     tbody.replaceChildren();
@@ -562,9 +578,16 @@
     const q = state.taskSearch.trim().toLowerCase();
     const list = raw.filter((t) => {
       if (!inSelectedWindow(t.ended_at)) return false;
-      if (state.taskFilter !== "all" && t.outcome !== state.taskFilter) return false;
+      const gh = t.gh_status || t.outcome || "";
+      if (state.taskFilter !== "all") {
+        if (state.taskFilter === "comment") {
+          if (gh !== "comment" && gh !== "review" && gh !== "pr_updated") return false;
+        } else if (gh !== state.taskFilter) {
+          return false;
+        }
+      }
       if (q) {
-        const hay = `${t.ref || ""} ${t.relay || ""} ${t.primary_model || ""} ${t.kind || ""} ${t.hub || ""} ${t.outcome || ""}`.toLowerCase();
+        const hay = `${t.ref || ""} ${t.pr_ref || ""} ${t.relay || ""} ${t.primary_model || ""} ${t.kind || ""} ${t.hub || ""} ${t.gh_label || ""} ${t.outcome || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -577,21 +600,37 @@
     }
 
     for (const t of list) {
-      const tone = t.outcome === "success" ? "green" : t.outcome === "failure" ? "red" : "amber";
+      const ghCode = t.gh_status || t.outcome || "";
+      const ghTone = ghStatusTone(ghCode);
+      const ghLabel = t.gh_label || t.outcome || "—";
       const kindTone = t.kind === "fix-pr" ? "violet" : "muted";
-      const refNode = t.url
-        ? el("a", { href: t.url, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, t.ref)
-        : el("span", { class: "mono", style: "font-size:12px" }, t.ref || "—");
+      const links = el("div", { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap" });
+      if (t.url) {
+        links.appendChild(el("a", { href: t.url, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, t.ref));
+      } else {
+        links.appendChild(el("span", { class: "mono", style: "font-size:12px" }, t.ref || "—"));
+      }
+      if (t.pr_url && t.pr_ref) {
+        links.appendChild(
+          el("a", {
+            href: t.pr_url,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            class: `pill pill-${ghTone} mono`,
+            style: "font-size:11px",
+          }, `→ ${t.pr_ref}`)
+        );
+      }
       tbody.appendChild(
         el("tr", {},
           el("td", { class: "meta-text mono", style: "white-space:nowrap", title: t.ended_at || "" }, formatAgo(t.ended_at)),
           el("td", { class: "mono", style: "white-space:nowrap;font-size:12px;color:var(--text-secondary)" }, formatDuration(t.duration_sec)),
-          el("td", {}, el("span", { class: `pill pill-${tone}` }, t.outcome || "—")),
+          el("td", {}, el("span", { class: `pill pill-${ghTone}` }, ghLabel)),
           el("td", {}, el("span", { class: `pill pill-${kindTone} mono`, style: "font-size:11px" }, t.kind || "issue")),
           el("td", { class: "mono", style: "font-size:12px;color:var(--sky);white-space:nowrap" }, t.relay || "—"),
           el("td", {}, formatModelBadge(t.primary_model, t.models, t.model_attribution)),
           el("td", { class: "num mono", style: "font-size:12px" }, t.llm_calls ? String(t.llm_calls) : "—"),
-          el("td", {}, refNode)
+          el("td", {}, links)
         )
       );
     }

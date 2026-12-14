@@ -186,6 +186,7 @@
           <div class="filter-bar" role="group" aria-label="Filter PRs by state">
             <button type="button" class="chip active" data-pr-filter="all" aria-pressed="true">All</button>
             <button type="button" class="chip" data-pr-filter="open" aria-pressed="false">Open</button>
+            <button type="button" class="chip" data-pr-filter="draft" aria-pressed="false">Draft</button>
             <button type="button" class="chip" data-pr-filter="merged" aria-pressed="false">Merged</button>
             <button type="button" class="chip" data-pr-filter="closed" aria-pressed="false">Closed</button>
           </div>
@@ -251,21 +252,26 @@
           <h2 id="h-detailed-tasks">Detailed Tasks</h2>
           <span class="count-badge" id="detailed-tasks-badge">0</span>
         </div>
-        <div class="filter-bar" role="group" aria-label="Filter detailed tasks by timeframe and outcome">
+        <div class="filter-bar" role="group" aria-label="Filter detailed tasks by timeframe and GitHub status">
           <button type="button" class="chip active" data-window="24h" aria-pressed="true">24h</button>
           <button type="button" class="chip" data-window="7d" aria-pressed="false">7d</button>
           <button type="button" class="chip" data-window="30d" aria-pressed="false">30d</button>
           <button type="button" class="chip" data-window="all" aria-pressed="false">All</button>
           <span class="meta-text" aria-hidden="true">|</span>
           <button type="button" class="chip active" data-task-filter="all" aria-pressed="true">All</button>
-          <button type="button" class="chip" data-task-filter="success" aria-pressed="false">Success</button>
+          <button type="button" class="chip" data-task-filter="pr_open" aria-pressed="false">PR Open</button>
+          <button type="button" class="chip" data-task-filter="pr_draft" aria-pressed="false">PR Draft</button>
+          <button type="button" class="chip" data-task-filter="pr_merged" aria-pressed="false">PR Merged</button>
+          <button type="button" class="chip" data-task-filter="pr_closed" aria-pressed="false">PR Closed</button>
+          <button type="button" class="chip" data-task-filter="comment" aria-pressed="false">Comment</button>
           <button type="button" class="chip" data-task-filter="failure" aria-pressed="false">Failure</button>
+          <button type="button" class="chip" data-task-filter="cancelled" aria-pressed="false">Cancelled</button>
         </div>
       </div>
 
       <div class="search-row">
-        <label for="task-search" class="visually-hidden">Search tasks by repo, issue, relay, model, or hive</label>
-        <input id="task-search" type="search" class="search-input" placeholder="Search tasks by repo, issue #, relay, model, kind, or hive…">
+        <label for="task-search" class="visually-hidden">Search tasks by repo, issue, relay, model, or GitHub status</label>
+        <input id="task-search" type="search" class="search-input" placeholder="Search tasks by repo, issue #, PR, relay, model, status, or hive…">
       </div>
 
       <div class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="detailed-tasks-caption">
@@ -275,12 +281,12 @@
             <tr>
               <th scope="col">Ended</th>
               <th scope="col">Duration</th>
-              <th scope="col">Outcome</th>
+              <th scope="col">GitHub Status</th>
               <th scope="col">Kind</th>
               <th scope="col">Relay</th>
               <th scope="col">Model(s)</th>
               <th scope="col" class="num">Calls</th>
-              <th scope="col">Task / Issue</th>
+              <th scope="col">Task / PR</th>
             </tr>
           </thead>
           <tbody id="detailed-tasks-body">
