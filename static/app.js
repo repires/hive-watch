@@ -189,6 +189,29 @@
     }
   }
 
+  function shortModelName(id) {
+    if (!id) return "—";
+    const parts = id.split("/");
+    return parts.length > 1 ? parts[parts.length - 1] : id;
+  }
+
+  function formatModelBadge(primary, models, attribution) {
+    if (!primary) return el("span", { class: "meta-text" }, "—");
+    const extra = Math.max(0, (models || []).length - 1);
+    const tipParts = (models || []).map((m) => `${m.id} (${m.calls} calls)`);
+    if (attribution === "window") tipParts.push("source: shared pool window");
+    else if (attribution === "exact") tipParts.push("source: exact relay key");
+    const tip = tipParts.join(" · ") || primary;
+    const tone = primary.startsWith("nvidia/") ? "green" : primary.startsWith("openrouter/") ? "sky" : "muted";
+    const wrap = el("span", { style: "display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap", title: tip },
+      el("span", { class: `pill pill-${tone} mono`, style: "font-size:11px" }, shortModelName(primary))
+    );
+    if (extra > 0) {
+      wrap.appendChild(el("span", { class: "pill pill-muted mono", style: "font-size:10px" }, `+${extra}`));
+    }
+    return wrap;
+  }
+
   function render9Router(snap) {
     const nr = snap.ninerouter;
     const tel = nr.telemetry || {};
@@ -220,7 +243,7 @@
     tbody.replaceChildren();
     const models = tel.models || [];
     if (!models.length) {
-      tbody.appendChild(el("tr", {}, el("td", { colspan: 5, class: "empty-cell" }, "No model telemetry yet")));
+      tbody.appendChild(el("tr", {}, el("td", { colspan: 6, class: "empty-cell" }, "No model telemetry yet")));
       return;
     }
 
@@ -238,12 +261,27 @@
           );
 
       const provTone = m.provider === "nvidia" ? "green" : m.provider === "openrouter" ? "sky" : "muted";
+      const tOk = m.tasks_ok || 0;
+      const tFail = m.tasks_fail || 0;
+      const activeN = m.active_relays || 0;
+      const tasksCell = (tOk || tFail || activeN)
+        ? el("div", { style: "display:flex;align-items:center;gap:5px;flex-wrap:wrap" },
+            el("span", { class: "mono", style: "font-size:12px" },
+              el("span", { style: "color:var(--green);font-weight:600" }, String(tOk)),
+              "/",
+              el("span", { style: tFail ? "color:var(--red)" : "color:var(--text-muted)" }, String(tFail))
+            ),
+            activeN ? el("span", { class: "pill pill-green", style: "font-size:10px" }, `${activeN} live`) : null
+          )
+        : el("span", { class: "meta-text" }, "—");
+
       tbody.appendChild(
         el("tr", {},
           el("td", { class: "mono", style: "font-size:12px", title: m.id }, shortName),
           el("td", {}, el("span", { class: `pill pill-${provTone}` }, m.provider)),
           el("td", { class: "num mono" }, String(m.succeeded)),
           el("td", { class: "num mono", style: m.failed > 0 ? "color:var(--amber)" : "" }, String(m.failed)),
+          el("td", {}, tasksCell),
           el("td", {}, rateCell)
         )
       );
@@ -266,6 +304,14 @@
     if (relay.task && relay.task.url) {
       dl.appendChild(el("dt", {}, "Active Issue"));
       dl.appendChild(el("dd", {}, el("a", { href: relay.task.url, target: "_blank", rel: "noopener noreferrer" }, `${relay.task.repo}#${relay.task.issue}`)));
+    }
+    if (relay.task && relay.task.primary_model) {
+      const modeTag = relay.task.model_attribution === "exact" ? "exact relay key" : "shared pool window";
+      dl.appendChild(el("dt", {}, "Task Model(s)"));
+      const mList = (relay.task.models || []).length
+        ? relay.task.models.map((m) => `${m.id} (${m.calls})`).join(", ")
+        : relay.task.primary_model;
+      dl.appendChild(el("dd", { class: "mono", style: "font-size:12px" }, `${mList} [${modeTag}]`));
     }
     body.appendChild(dl);
 
@@ -304,7 +350,8 @@
         ? el("div", { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap" },
             el("span", { class: "pill pill-green" }, "working"),
             el("a", { href: r.task.url, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px", onclick: (e) => e.stopPropagation() },
-              `${r.task.repo}#${r.task.issue}`)
+              `${r.task.repo}#${r.task.issue}`),
+            r.task.primary_model ? formatModelBadge(r.task.primary_model, r.task.models, r.task.model_attribution) : null
           )
         : el("span", { class: `pill pill-${stateTone}` }, r.state_label);
 
@@ -428,7 +475,7 @@
         : (snap.tasks.failures || []);
       const list = rawList.filter((t) => inSelectedWindow(t.ended_at));
       if (!list.length) {
-        tbody.appendChild(el("tr", {}, el("td", { colspan: 4, class: "empty-cell" }, `No recent ${state.rightTab}`)));
+        tbody.appendChild(el("tr", {}, el("td", { colspan: 5, class: "empty-cell" }, `No recent ${state.rightTab}`)));
         return;
       }
       for (const t of list) {
@@ -441,6 +488,7 @@
             el("td", { class: "meta-text mono", style: "white-space:nowrap" }, formatAgo(t.ended_at)),
             el("td", {}, el("span", { class: `pill pill-${tone}` }, t.outcome)),
             el("td", { class: "mono", style: "font-size:12px;color:var(--sky)" }, t.relay),
+            el("td", {}, formatModelBadge(t.primary_model, t.models, t.model_attribution)),
             el("td", {}, refNode)
           )
         );

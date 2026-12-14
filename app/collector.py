@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import json
 import re
@@ -233,6 +234,7 @@ def normalize_relay(raw: dict[str, Any]) -> dict[str, Any]:
         task_info = {
             "repo": repo,
             "issue": issue,
+            "started_at": task.get("started_at"),
             "url": f"https://github.com/{repo}/issues/{issue}" if repo and issue else None,
         }
     elif status.get("cli_reason"):
@@ -333,6 +335,74 @@ def classify_prs(prs: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
         else:
             groups["closed"].append(pr)
     return groups
+
+
+def attribute_task_models(
+    usage_rows: list[tuple[float, str, str, int]],
+    key_to_relay: dict[str, str],
+    relay_name: str,
+    started_at: str | None,
+    ended_at: str | None = None,
+    fallback_model: str = "",
+) -> dict[str, Any]:
+    """Resolve actual upstream 9Router model(s) used during a relay task window.
+
+    usage_rows must be sorted by unix timestamp ascending:
+      (ts_unix, full_model_id, api_key, total_tokens)
+    If relay_name has a dedicated 9Router API key in key_to_relay, attribution is
+    'exact' (only calls made by that relay's key). Otherwise, falls back to
+    'window' correlation across the shared pool during [started_at, ended_at].
+    """
+    start_dt = parse_iso_utc(started_at)
+    if start_dt is None or not usage_rows:
+        return {
+            "primary_model": fallback_model or None,
+            "models": [],
+            "attribution": "alias" if fallback_model else "none",
+            "llm_calls": 0,
+            "llm_tokens": 0,
+        }
+
+    end_dt = parse_iso_utc(ended_at) or dt.datetime.now(dt.timezone.utc)
+    t_start = start_dt.timestamp()
+    t_end = max(t_start, end_dt.timestamp())
+
+    timestamps = [r[0] for r in usage_rows]
+    lo = bisect.bisect_left(timestamps, t_start)
+    hi = bisect.bisect_right(timestamps, t_end)
+
+    relay_keys = {k for k, name in key_to_relay.items() if name == relay_name}
+    mode = "exact" if relay_keys else "window"
+
+    calls_by_model: Counter[str] = Counter()
+    tokens_by_model: Counter[str] = Counter()
+    for i in range(lo, hi):
+        _, full_model, api_key, toks = usage_rows[i]
+        if relay_keys and api_key not in relay_keys:
+            continue
+        calls_by_model[full_model] += 1
+        tokens_by_model[full_model] += toks
+
+    if not calls_by_model:
+        return {
+            "primary_model": fallback_model or None,
+            "models": [],
+            "attribution": "alias" if fallback_model else "none",
+            "llm_calls": 0,
+            "llm_tokens": 0,
+        }
+
+    ranked = [
+        {"id": m, "calls": c, "tokens": tokens_by_model[m]}
+        for m, c in calls_by_model.most_common(4)
+    ]
+    return {
+        "primary_model": ranked[0]["id"],
+        "models": ranked,
+        "attribution": mode,
+        "llm_calls": sum(calls_by_model.values()),
+        "llm_tokens": sum(tokens_by_model.values()),
+    }
 
 
 def compute_work_done(
@@ -568,6 +638,29 @@ class Collector:
                             "30d": {"requests": int(u_row[4] or 0), "tokens": int(u_row[5] or 0)},
                             "all": {"requests": int(u_row[6] or 0), "tokens": int(u_row[7] or 0)},
                         }
+                    # Load apiKeys map and recent usageHistory (last 7d) for per-task model attribution
+                    key_to_relay: dict[str, str] = {}
+                    for k_val, k_name in con.execute("SELECT key, name FROM apiKeys WHERE isActive = 1").fetchall():
+                        if k_val and k_name:
+                            key_to_relay[str(k_val)] = str(k_name)
+                    usage_rows: list[tuple[float, str, str, int]] = []
+                    for ts_s, prov, mod, akey, ptok, ctok in con.execute(
+                        """
+                        SELECT timestamp, provider, model, COALESCE(apiKey, ''),
+                               COALESCE(promptTokens, 0), COALESCE(completionTokens, 0)
+                        FROM usageHistory
+                        WHERE timestamp >= ?
+                        ORDER BY timestamp ASC
+                        """,
+                        (c7,),
+                    ).fetchall():
+                        parsed_ts = parse_iso_utc(ts_s)
+                        if parsed_ts is None or not mod:
+                            continue
+                        full_mod = f"{prov}/{mod}" if prov else str(mod)
+                        usage_rows.append((parsed_ts.timestamp(), full_mod, str(akey), int(ptok) + int(ctok)))
+                    info["_key_to_relay"] = key_to_relay
+                    info["_usage_rows"] = usage_rows
                 finally:
                     con.close()
             except Exception:
@@ -696,34 +789,88 @@ class Collector:
         relays = [normalize_relay(r) for r in raw_relays]
         hives = aggregate_hives(relays, registry_names)
 
+        usage_rows = ninerouter.pop("_usage_rows", [])
+        key_to_relay = ninerouter.pop("_key_to_relay", {})
+
+        # Attribute upstream model(s) to each active working relay
+        active_model_counts: Counter[str] = Counter()
+        for r in relays:
+            if r["state"] == "working" and r.get("task"):
+                attr = attribute_task_models(
+                    usage_rows,
+                    key_to_relay,
+                    r["name"],
+                    r["task"].get("started_at"),
+                    None,
+                    fallback_model=r.get("model") or "",
+                )
+                r["task"]["primary_model"] = attr["primary_model"]
+                r["task"]["models"] = attr["models"]
+                r["task"]["model_attribution"] = attr["attribution"]
+                r["task"]["llm_calls"] = attr["llm_calls"]
+                if attr["primary_model"]:
+                    active_model_counts[attr["primary_model"]] += 1
+
         # Strip verbose per-relay subscriptions from response payload to keep JSON compact
         relay_summaries = [{k: v for k, v in r.items() if k != "subscriptions"} for r in relays]
         counts = Counter(r["state"] for r in relay_summaries)
         total_subagents = sum(r["subagents"] for r in relay_summaries)
 
-        # Aggregate recent tasks
+        # Aggregate recent tasks + resolve upstream model(s) per task
         runs: list[dict[str, Any]] = []
+        model_task_ok: Counter[str] = Counter()
+        model_task_fail: Counter[str] = Counter()
         for raw in raw_relays:
             for d in raw.get("activity") or []:
                 ended_dt = parse_iso_utc(d.get("ended_at"))
                 repo = d.get("repo") or ""
                 num = d.get("number")
+                outcome = str(d.get("outcome") or "")
+                attr = attribute_task_models(
+                    usage_rows,
+                    key_to_relay,
+                    raw["session"],
+                    d.get("started_at"),
+                    d.get("ended_at"),
+                    fallback_model=str(d.get("model") or ""),
+                )
+                pm = attr["primary_model"]
+                if pm:
+                    if outcome == "success":
+                        model_task_ok[pm] += 1
+                    elif outcome == "failure":
+                        model_task_fail[pm] += 1
                 runs.append(
                     {
                         "relay": raw["session"],
-                        "outcome": str(d.get("outcome") or ""),
+                        "outcome": outcome,
                         "repo": repo,
                         "number": num,
                         "ref": f"{repo}#{num}" if repo and num else repo,
                         "url": f"https://github.com/{repo}/issues/{num}" if repo and num else None,
                         "ended_at": d.get("ended_at"),
                         "started_at": d.get("started_at"),
+                        "primary_model": pm,
+                        "models": attr["models"],
+                        "model_attribution": attr["attribution"],
+                        "llm_calls": attr["llm_calls"],
                         "_sort": ended_dt or dt.datetime.min.replace(tzinfo=dt.timezone.utc),
                     }
                 )
         runs.sort(key=lambda r: r["_sort"], reverse=True)
         for r in runs:
             r.pop("_sort", None)
+
+        # Enrich 9Router model telemetry rows with task outcomes & active relay counts
+        for mrow in (ninerouter.get("telemetry") or {}).get("models") or []:
+            mid = mrow["id"]
+            t_ok = model_task_ok.get(mid, 0)
+            t_fail = model_task_fail.get(mid, 0)
+            t_tot = t_ok + t_fail
+            mrow["tasks_ok"] = t_ok
+            mrow["tasks_fail"] = t_fail
+            mrow["task_rate"] = round((t_ok / t_tot) * 100, 1) if t_tot else None
+            mrow["active_relays"] = active_model_counts.get(mid, 0)
 
         successes = [r for r in runs if r["outcome"] == "success"][:50]
         failures = [r for r in runs if r["outcome"] == "failure"][:50]

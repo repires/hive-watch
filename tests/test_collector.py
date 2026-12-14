@@ -7,6 +7,7 @@ import unittest
 
 from app.collector import (
     aggregate_hives,
+    attribute_task_models,
     classify_prs,
     compute_work_done,
     natural_key,
@@ -134,6 +135,38 @@ class TestCollector(unittest.TestCase):
         self.assertEqual(wd["30d"]["tasks_total"], 3)
         self.assertEqual(wd["all"]["tasks_total"], 4)
         self.assertEqual(wd["all"]["prs_total"], 3)
+
+    def test_attribute_task_models_exact_and_window(self) -> None:
+        t0 = dt.datetime(2026, 12, 14, 2, 0, 0, tzinfo=dt.timezone.utc).timestamp()
+        usage_rows = [
+            (t0 + 10, "openrouter/meta/muse-ember-1.1:free", "key-r1", 1000),
+            (t0 + 20, "nvidia/poolside/laguna-xs-2.1", "key-r2", 2000),
+            (t0 + 30, "openrouter/meta/muse-ember-1.1:free", "key-r1", 1500),
+        ]
+        # Exact attribution via dedicated relay key
+        exact = attribute_task_models(
+            usage_rows,
+            {"key-r1": "hive-omp-relay-1"},
+            "hive-omp-relay-1",
+            "2026-12-14T02:00:00Z",
+            "2026-12-14T02:01:00Z",
+        )
+        self.assertEqual(exact["attribution"], "exact")
+        self.assertEqual(exact["primary_model"], "openrouter/meta/muse-ember-1.1:free")
+        self.assertEqual(exact["llm_calls"], 2)
+        self.assertEqual(exact["llm_tokens"], 2500)
+
+        # Window attribution when relay shares default key
+        win = attribute_task_models(
+            usage_rows,
+            {"key-r1": "Default Key"},
+            "hive-omp-relay-9",
+            "2026-12-14T02:00:00Z",
+            "2026-12-14T02:01:00Z",
+        )
+        self.assertEqual(win["attribution"], "window")
+        self.assertEqual(win["primary_model"], "openrouter/meta/muse-ember-1.1:free")
+        self.assertEqual(win["llm_calls"], 3)
 
 
 if __name__ == "__main__":
