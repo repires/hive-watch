@@ -170,7 +170,7 @@ export default {
         status: res.status,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": requireCfAccess ? "no-store" : "public, max-age=15",
+          "Cache-Control": requireCfAccess ? "no-store" : "public, max-age=0, s-maxage=15",
           ...SECURITY_HEADERS,
         },
       });
