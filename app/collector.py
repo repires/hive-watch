@@ -777,31 +777,50 @@ class Collector:
                     if p_row:
                         info["active_providers"] = int(p_row[0])
                     now_utc = dt.datetime.now(dt.timezone.utc)
+                    c_today = now_utc.replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
                     c24 = (now_utc - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
                     c7 = (now_utc - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
                     c30 = (now_utc - dt.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                    u_row = con.execute(
-                        """
-                        SELECT
-                            SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
-                            SUM(CASE WHEN timestamp >= ? THEN COALESCE(promptTokens,0)+COALESCE(completionTokens,0) ELSE 0 END),
-                            SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
-                            SUM(CASE WHEN timestamp >= ? THEN COALESCE(promptTokens,0)+COALESCE(completionTokens,0) ELSE 0 END),
-                            SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
-                            SUM(CASE WHEN timestamp >= ? THEN COALESCE(promptTokens,0)+COALESCE(completionTokens,0) ELSE 0 END),
-                            COUNT(*),
-                            SUM(COALESCE(promptTokens,0)+COALESCE(completionTokens,0))
-                        FROM usageHistory
-                        """,
-                        (c24, c24, c7, c7, c30, c30),
-                    ).fetchone()
-                    if u_row:
-                        llm_windows = {
-                            "24h": {"requests": int(u_row[0] or 0), "tokens": int(u_row[1] or 0)},
-                            "7d": {"requests": int(u_row[2] or 0), "tokens": int(u_row[3] or 0)},
-                            "30d": {"requests": int(u_row[4] or 0), "tokens": int(u_row[5] or 0)},
-                            "all": {"requests": int(u_row[6] or 0), "tokens": int(u_row[7] or 0)},
+                    c60 = (now_utc - dt.timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+                    def _q_window(since_iso: str | None) -> dict[str, Any]:
+                        where = "WHERE timestamp >= ?" if since_iso else ""
+                        params = (since_iso,) if since_iso else ()
+                        r_w = con.execute(
+                            f"""
+                            SELECT
+                                COUNT(*),
+                                COALESCE(SUM(COALESCE(promptTokens, 0)), 0),
+                                COALESCE(SUM(COALESCE(json_extract(tokens, '$.cached_tokens'), json_extract(tokens, '$.cache_read_input_tokens'), 0)), 0),
+                                COALESCE(SUM(COALESCE(completionTokens, 0)), 0),
+                                COALESCE(SUM(COALESCE(cost, 0.0)), 0.0)
+                            FROM usageHistory
+                            {where}
+                            """,
+                            params,
+                        ).fetchone()
+                        reqs = int(r_w[0] or 0)
+                        inp = int(r_w[1] or 0)
+                        cached = int(r_w[2] or 0)
+                        outp = int(r_w[3] or 0)
+                        est_cost = round(float(r_w[4] or 0.0), 2)
+                        return {
+                            "requests": reqs,
+                            "input_tokens": inp,
+                            "cached_tokens": cached,
+                            "output_tokens": outp,
+                            "tokens": inp + outp,
+                            "est_cost": est_cost,
                         }
+
+                    llm_windows = {
+                        "today": _q_window(c_today),
+                        "24h": _q_window(c24),
+                        "7d": _q_window(c7),
+                        "30d": _q_window(c30),
+                        "60d": _q_window(c60),
+                        "all": _q_window(None),
+                    }
                     # Load apiKeys map and recent usageHistory (last 7d) for per-task model attribution
                     key_to_relay: dict[str, str] = {}
                     for k_val, k_name in con.execute("SELECT key, name FROM apiKeys WHERE isActive = 1").fetchall():

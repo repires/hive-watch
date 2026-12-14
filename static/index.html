@@ -67,6 +67,44 @@
       </article>
     </section>
 
+    <!-- 9Router Token & Cost Usage Strip -->
+    <section class="usage-strip-section" aria-labelledby="h-usage-overview">
+      <div class="usage-strip-header">
+        <h2 id="h-usage-overview">9Router Usage Overview</h2>
+        <div class="pill-segment" role="group" aria-label="Select 9Router usage time window">
+          <button type="button" class="seg-btn active" data-usage-win="today" aria-pressed="true">Today</button>
+          <button type="button" class="seg-btn" data-usage-win="24h" aria-pressed="false">24h</button>
+          <button type="button" class="seg-btn" data-usage-win="7d" aria-pressed="false">7D</button>
+          <button type="button" class="seg-btn" data-usage-win="30d" aria-pressed="false">30D</button>
+          <button type="button" class="seg-btn" data-usage-win="60d" aria-pressed="false">60D</button>
+          <button type="button" class="seg-btn" data-usage-win="all" aria-pressed="false">All</button>
+        </div>
+      </div>
+      <div class="usage-grid">
+        <article class="usage-tile">
+          <span class="usage-label">Total Requests</span>
+          <span class="usage-num mono" id="u-requests">—</span>
+        </article>
+        <article class="usage-tile">
+          <span class="usage-label">Total Input Tokens</span>
+          <span class="usage-num mono u-orange" id="u-input">—</span>
+        </article>
+        <article class="usage-tile">
+          <span class="usage-label">Cached Tokens</span>
+          <span class="usage-num mono u-blue" id="u-cached">—</span>
+        </article>
+        <article class="usage-tile">
+          <span class="usage-label">Output Tokens</span>
+          <span class="usage-num mono u-green" id="u-output">—</span>
+        </article>
+        <article class="usage-tile">
+          <span class="usage-label">Est. Cost</span>
+          <span class="usage-num mono u-amber" id="u-cost">—</span>
+          <span class="usage-note">Estimated, not actual billing</span>
+        </article>
+      </div>
+    </section>
+
     <!-- Work Done Rollup (24h / 7d / 30d / All) -->
     <section class="card" aria-labelledby="h-work-done">
       <div class="card-header">

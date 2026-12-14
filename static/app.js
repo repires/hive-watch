@@ -6,6 +6,7 @@
     snapshot: null,
     paused: false,
     window: "24h",
+    usageWin: "today",
     relayFilter: "all",
     relaySearch: "",
     prFilter: "all",
@@ -156,6 +157,18 @@
         ? `${s.prs_total} Hive PRs tracked (@${snap.prs.author})`
         : "Set GITHUB_AUTHOR to track PRs";
     }
+  }
+
+  function renderUsageStrip(snap) {
+    const wins = (snap.ninerouter && snap.ninerouter.llm_windows) || {};
+    const u = wins[state.usageWin] || wins["24h"] || null;
+    if (!u) return;
+    const fmtInt = (v) => Number(v || 0).toLocaleString("en-US");
+    $("u-requests").textContent = fmtInt(u.requests);
+    $("u-input").textContent = fmtInt(u.input_tokens ?? u.tokens ?? 0);
+    $("u-cached").textContent = fmtInt(u.cached_tokens ?? 0);
+    $("u-output").textContent = fmtInt(u.output_tokens ?? 0);
+    $("u-cost").textContent = `~$${Number(u.est_cost || 0).toFixed(2)}`;
   }
 
   function renderWorkDone(snap) {
@@ -797,6 +810,7 @@
   function renderAll() {
     if (!state.snapshot) return;
     renderKPIs(state.snapshot);
+    renderUsageStrip(state.snapshot);
     renderWorkDone(state.snapshot);
     render9Router(state.snapshot);
     renderRelays(state.snapshot);
@@ -879,6 +893,18 @@
     btn.addEventListener("click", () => {
       state.taskFilter = btn.dataset.taskFilter;
       document.querySelectorAll("[data-task-filter]").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      renderAll();
+    });
+  });
+
+  document.querySelectorAll("[data-usage-win]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.usageWin = btn.dataset.usageWin;
+      document.querySelectorAll("[data-usage-win]").forEach((b) => {
         const active = b === btn;
         b.classList.toggle("active", active);
         b.setAttribute("aria-pressed", String(active));
