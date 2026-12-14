@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import threading
 import unittest
@@ -66,6 +67,55 @@ class TestServer(unittest.TestCase):
                 self.assertEqual(r.status, 200)
                 html = r.read().decode()
                 self.assertIn("Hive Watch", html)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_snapshot_etag_304_and_gzip(self) -> None:
+        srv, base = self._start(Config())
+        try:
+            with urllib.request.urlopen(f"{base}/api/snapshot", timeout=3) as r:
+                etag = r.headers["ETag"]
+                r.read()
+            req = urllib.request.Request(f"{base}/api/snapshot", headers={"If-None-Match": etag})
+            try:
+                with urllib.request.urlopen(req, timeout=3) as r:
+                    self.assertEqual(r.status, 304)
+                    self.assertEqual(r.read(), b"")
+            except urllib.error.HTTPError as e:  # urllib raises on 304; browsers don't
+                self.assertEqual(e.code, 304)
+                self.assertEqual(e.read(), b"")
+            req = urllib.request.Request(f"{base}/api/snapshot", headers={"Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                self.assertEqual(r.headers["Content-Encoding"], "gzip")
+                self.assertEqual(json.loads(gzip.decompress(r.read()))["summary"]["relays_total"], 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_conditional_and_gzip_negotiation(self) -> None:
+        srv, base = self._start(Config(require_cf_access=True, cf_access_allowed_emails=["me@example.com"]))
+        try:
+            auth = {
+                "Cf-Access-Jwt-Assertion": "test.jwt.token",
+                "Cf-Access-Authenticated-User-Email": "me@example.com",
+            }
+            req = urllib.request.Request(f"{base}/api/snapshot", headers=auth)
+            with urllib.request.urlopen(req, timeout=3) as r:
+                etag = r.headers["ETag"]
+                r.read()
+            # Same ETag but unauthenticated must be 401, never 304.
+            req = urllib.request.Request(f"{base}/api/snapshot", headers={"If-None-Match": etag})
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(ctx.exception.code, 401)
+            # gzip;q=0 explicitly refuses gzip.
+            req = urllib.request.Request(
+                f"{base}/api/snapshot", headers={**auth, "Accept-Encoding": "gzip;q=0"}
+            )
+            with urllib.request.urlopen(req, timeout=3) as r:
+                self.assertIsNone(r.headers["Content-Encoding"])
+                r.read()
         finally:
             srv.shutdown()
             srv.server_close()

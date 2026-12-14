@@ -311,7 +311,7 @@ a:hover {
 
 @media (max-width: 600px) {
   .usage-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -423,7 +423,7 @@ a:hover {
 
 .pill-green { background: var(--green-bg); color: var(--green); }
 .pill-amber { background: var(--amber-bg); color: var(--amber); }
-.pill-red { background: var(--red-bg); color: var(--red); }
+.pill-red { background: var(--red-bg); color: #ff7b72; }
 .pill-sky { background: var(--sky-bg); color: var(--sky); }
 .pill-violet { background: var(--violet-bg); color: var(--violet); }
 .pill-muted { background: var(--bg-surface); color: var(--text-secondary); }
@@ -516,6 +516,10 @@ a:hover {
 
 .data-table tbody tr:hover {
   background: var(--bg-hover);
+}
+
+.data-table tbody tr:hover .meta-text {
+  color: var(--text-secondary);
 }
 
 .data-table tbody tr.clickable {
@@ -759,10 +763,27 @@ dialog.modal::backdrop {
 
 @media (max-width: 600px) {
   .kpi-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .shell {
     padding: 12px;
+  }
+  .data-table {
+    min-inline-size: 600px;
+  }
+  .filter-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+  .filter-bar > * {
+    flex: 0 0 auto;
+  }
+  .kpi-value-row {
+    flex-wrap: wrap;
+  }
+  .kpi-value {
+    font-size: 20px;
   }
 }
 
@@ -771,4 +792,166 @@ dialog.modal::backdrop {
     animation-duration: 0.001ms !important;
     transition-duration: 0.001ms !important;
   }
+}
+
+/* Tabs */
+.tabbar {
+  padding: 8px 20px 0;
+  max-width: 1520px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.tablist {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+}
+
+.tab-btn {
+  min-block-size: 40px;
+  padding: 8px 16px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.tab-btn:hover {
+  color: var(--text-primary);
+}
+
+.tab-btn.active {
+  color: var(--sky);
+  border-bottom-color: var(--sky);
+}
+
+.shell > section[data-panel] {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.shell > section[data-panel][hidden] {
+  display: none;
+}
+
+/* Needs attention */
+.attention-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.attention-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  width: 100%;
+  min-block-size: 40px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--amber);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.attention-item.tone-red {
+  border-inline-start-color: var(--red);
+}
+
+.attention-item.tone-green {
+  border-inline-start-color: var(--green);
+  cursor: default;
+}
+
+.attention-item:hover:not(.tone-green) {
+  background: var(--bg-hover);
+}
+
+/* Sparkline + simple lists */
+.spark-wrap svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.simple-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-block-size: 260px;
+  overflow: auto;
+}
+
+.simple-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  font-size: 13px;
+}
+
+/* Relay row button + misc */
+.relay-name-btn {
+  border: none;
+  background: transparent;
+  min-block-size: 24px;
+  padding: 2px 4px;
+  color: var(--sky);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.relay-name-btn:hover {
+  text-decoration: underline;
+}
+
+.pill-new {
+  font-size: 10px;
+  padding: 0 6px;
+}
+
+.modal-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* A11y pass: sticky-offset for focus scrolling, button pills, interactive borders */
+html {
+  scroll-padding-top: 84px;
+}
+
+.table-wrapper {
+  scroll-padding-top: 38px;
+}
+
+.pill-btn {
+  font-family: inherit;
+}
+
+.search-input,
+.chip,
+.btn-secondary {
+  border-color: #546c8c;
 }

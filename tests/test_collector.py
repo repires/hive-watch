@@ -3,22 +3,44 @@
 from __future__ import annotations
 
 import datetime as dt
+import sqlite3
 import unittest
+from unittest.mock import patch
 
 from app.collector import (
+    Collector,
     aggregate_hives,
     attribute_pr_models,
+    build_usage_index,
     attribute_task_models,
-    classify_prs,
     compute_work_done,
     natural_key,
     normalize_relay,
     parse_9router_logs,
+    query_llm_windows,
+    query_model_usage,
     resolve_task_github_status,
 )
+from app.config import Config
 
 
 class TestCollector(unittest.TestCase):
+    @patch("app.collector.subprocess.run")
+    def test_discover_excludes_cleanly_stopped_relays(self, docker_run) -> None:
+        image = "ghcr.io/hivecommons/hive-contributor:edge"
+        docker_run.return_value.stdout = "\n".join(
+            [
+                f"{image}\thive-omp-relay-1\trunning\tUp 10 minutes",
+                f"{image}\thive-omp-relay-2\texited\tExited (0) 2 minutes ago",
+                f"{image}\thive-omp-relay-3\texited\tExited (1) 2 minutes ago",
+                f"{image}\thive-omp-relay-4\trestarting\tRestarting (1) 2 seconds ago",
+            ]
+        )
+        self.assertEqual(
+            Collector(Config())._discover_docker_relays(),
+            [("hive-omp-relay-1", "running"), ("hive-omp-relay-3", "exited"), ("hive-omp-relay-4", "restarting")],
+        )
+
     def test_natural_key_orders_relays_numerically(self) -> None:
         names = ["hive-omp-relay-10", "hive-omp-relay-2", "hive-omp-relay-1", "hive-omp-relay-20"]
         self.assertEqual(
@@ -100,22 +122,6 @@ class TestCollector(unittest.TestCase):
         self.assertEqual(hives[0]["actionable_items"], 3)
         self.assertFalse(hives[1]["healthy"])
         self.assertEqual(hives[1]["issues"], {"discovery-unavailable": 1})
-
-    def test_classify_prs(self) -> None:
-        groups = classify_prs(
-            [
-                {"ref": "a/b#1", "state": "open", "labels": ["stage/085-needs-decision"]},
-                {"ref": "a/b#2", "state": "open", "labels": ["enhancement"]},
-                {"ref": "a/b#5", "state": "draft", "draft": True, "labels": []},
-                {"ref": "a/b#3", "state": "merged", "labels": []},
-                {"ref": "a/b#4", "state": "closed", "labels": []},
-            ]
-        )
-        self.assertEqual(len(groups["open_needs_attention"]), 1)
-        self.assertEqual(len(groups["open_draft"]), 1)
-        self.assertEqual(len(groups["open_active"]), 1)
-        self.assertEqual(len(groups["merged"]), 1)
-        self.assertEqual(len(groups["closed"]), 1)
 
     def test_resolve_task_github_status(self) -> None:
         prs = [
@@ -221,6 +227,156 @@ class TestCollector(unittest.TestCase):
         )
         self.assertEqual(fallback["primary_model"], "openrouter/meta/muse-ember-1.1:free")
         self.assertEqual(fallback["attribution"], "window")
+
+
+def _usage_con(rows: list[tuple]) -> sqlite3.Connection:
+    con = sqlite3.connect(":memory:")
+    con.execute(
+        "CREATE TABLE usageHistory (timestamp TEXT, provider TEXT, model TEXT, "
+        "promptTokens INTEGER, completionTokens INTEGER, cost REAL, tokens TEXT)"
+    )
+    con.executemany("INSERT INTO usageHistory VALUES (?,?,?,?,?,?,?)", rows)
+    return con
+
+
+class TestUsageQueries(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 14, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+    def test_query_llm_windows(self) -> None:
+        con = _usage_con(
+            [
+                ("2026-12-14T01:00:00.000Z", "nvidia", "m/a", 100, 50, 1.5, '{"cached_tokens": 10}'),
+                ("2026-12-14T00:00:00.000Z", "nvidia", "m/a", 1, 1, 0.1, "{}"),
+                ("2026-12-13T13:00:00.000Z", "nvidia", "m/a", 200, 20, 2.5, "{}"),
+                ("2026-12-11T12:00:00.000Z", "nvidia", "m/a", 300, 30, 3.0, "{}"),
+                ("2026-11-04T12:00:00.000Z", "nvidia", "m/a", 400, 40, 4.0, "{}"),
+                ("2026-10-05T12:00:00.000Z", "nvidia", "m/a", 500, 50, 5.0, "{}"),
+            ]
+        )
+        w = query_llm_windows(con, self.NOW)
+        self.assertEqual(w["today"], {"requests": 2, "input_tokens": 101, "cached_tokens": 10, "output_tokens": 51, "tokens": 152, "est_cost": 1.6})
+        self.assertEqual(w["24h"]["requests"], 3)
+        self.assertEqual(w["24h"]["input_tokens"], 301)
+        self.assertEqual(w["7d"]["requests"], 4)
+        self.assertEqual(w["30d"]["requests"], 4)
+        self.assertEqual(w["60d"]["requests"], 5)
+        self.assertEqual(w["all"]["requests"], 6)
+        self.assertEqual(w["all"]["input_tokens"], 1501)
+        self.assertEqual(w["all"]["est_cost"], 16.1)
+
+    def test_query_model_usage_combo_scoped(self) -> None:
+        con = _usage_con(
+            [
+                ("2026-12-14T11:30:00.000Z", "openrouter", "meta/muse-ember-1.1:free", 100, 50, 0.5, "{}"),
+                ("2026-12-14T11:00:00.000Z", "openrouter", "meta/muse-ember-1.1:free", 100, 50, 0.5, "{}"),
+                ("2026-12-14T09:00:00.000Z", "openrouter", "meta/muse-ember-1.1:free", 10, 10, 0.1, "{}"),
+                ("2026-12-14T10:00:00.000Z", "nvidia", "poolside/laguna-xs-2.1", 20, 5, 0.2, "{}"),
+                ("2026-12-13T10:00:00.000Z", "nvidia", "poolside/laguna-xs-2.1", 999, 999, 9.9, "{}"),
+                ("2026-12-14T11:45:00.000Z", "nvidia", "other/model", 5, 5, 0.05, "{}"),
+            ]
+        )
+        rows = query_model_usage(
+            con,
+            ["openrouter/meta/muse-ember-1.1:free", "nvidia/poolside/laguna-xs-2.1", "nvidia/absent/model"],
+            self.NOW,
+        )
+        self.assertEqual([r["id"] for r in rows], ["openrouter/meta/muse-ember-1.1:free", "nvidia/poolside/laguna-xs-2.1", "nvidia/absent/model"])
+        muse = rows[0]
+        self.assertEqual(muse["provider"], "openrouter")
+        self.assertEqual(muse["requests_24h"], 3)
+        self.assertEqual(muse["requests_1h"], 2)
+        self.assertEqual(muse["tokens_24h"], 320)
+        self.assertEqual(muse["est_cost_24h"], 1.1)
+        self.assertEqual(muse["last_seen"], "2026-12-14T11:30:00.000Z")
+        self.assertEqual(rows[2]["requests_24h"], 0)
+        self.assertIsNone(rows[2]["last_seen"])
+
+        unscoped = query_model_usage(con, [], self.NOW)
+        self.assertIn("nvidia/other/model", [r["id"] for r in unscoped])
+
+
+class TestUsageIndexAndSnapshotShape(unittest.TestCase):
+    def _rows(self):
+        base = dt.datetime(2026, 12, 14, 10, 0, 0, tzinfo=dt.timezone.utc).timestamp()
+        return [
+            (base + 60, "prov/model-a", "k-relay1", 100),
+            (base + 120, "prov/model-b", "k-other", 50),
+            (base + 180, "prov/model-a", "k-relay1", 100),
+        ]
+
+    def test_index_matches_legacy_attribution(self) -> None:
+        rows = self._rows()
+        keymap = {"k-relay1": "hive-omp-relay-1"}
+        idx = build_usage_index(rows, keymap)
+        start = dt.datetime(2026, 12, 14, 10, 0, 0, tzinfo=dt.timezone.utc).isoformat()
+        end = dt.datetime(2026, 12, 14, 10, 10, 0, tzinfo=dt.timezone.utc).isoformat()
+        legacy = attribute_task_models(rows, keymap, "hive-omp-relay-1", start, end)
+        indexed = attribute_task_models(rows, keymap, "hive-omp-relay-1", start, end, index=idx)
+        self.assertEqual(indexed, legacy)
+        self.assertEqual(indexed["attribution"], "exact")
+
+    def test_refresh_snapshot_shape_and_exact_only_tallies(self) -> None:
+        usage = [
+            (dt.datetime(2026, 12, 14, 10, 1, tzinfo=dt.timezone.utc).timestamp(), "prov/model-a", "k-relay1", 100),
+            (dt.datetime(2026, 12, 14, 10, 2, tzinfo=dt.timezone.utc).timestamp(), "prov/model-a", "k-relay1", 100),
+            (dt.datetime(2026, 12, 14, 10, 3, tzinfo=dt.timezone.utc).timestamp(), "prov/model-b", "k-other", 50),
+            (dt.datetime(2026, 12, 14, 11, 3, tzinfo=dt.timezone.utc).timestamp(), "prov/model-b", "k-other", 50),
+        ]
+        raw_relay = {
+            "session": "hive-omp-relay-1",
+            "runtime": "Docker",
+            "ok": True,
+            "status": {
+                "subscriptions": [],
+                "current_task": {
+                    "repository": "o/r",
+                    "issue": 9,
+                    "started_at": "2026-12-14T10:00:00Z",
+                },
+            },
+            "env": {"AGENT_BACKEND": "OMP", "AGENT_MODEL": "9router/hive-free"},
+            "subagents": 0,
+            "has_tmux": True,
+            "activity": [
+                {"outcome": "success", "kind": "issue", "repo": "o/r", "number": 1,
+                 "started_at": "2026-12-14T10:00:00Z", "ended_at": "2026-12-14T10:10:00Z", "model": ""},
+                {"outcome": "failure", "kind": "issue", "repo": "o/r", "number": 2,
+                 "started_at": "2026-12-14T11:00:00Z", "ended_at": "2026-12-14T11:10:00Z", "model": ""},
+            ],
+        }
+        collector = Collector(Config())
+        with (
+            patch.object(Collector, "_discover_docker_relays", return_value=[("hive-omp-relay-1", "running")]),
+            patch.object(Collector, "_probe_docker_relay", return_value=raw_relay),
+            patch.object(Collector, "_fetch_registry", return_value={}),
+            patch.object(Collector, "_fetch_prs", return_value=([], None)),
+            patch.object(
+                Collector,
+                "_collect_9router",
+                return_value={
+                    "healthy": True,
+                    "telemetry": {"models": [{"id": "prov/model-a"}, {"id": "prov/model-b"}]},
+                    "llm_windows": {},
+                    "_usage_rows": usage,
+                    "_key_to_relay": {"k-relay1": "hive-omp-relay-1", "k-other": "Default Key"},
+                },
+            ),
+        ):
+            snap = collector.refresh_now(force_prs=True)
+
+        self.assertNotIn("groups", snap["prs"])
+        self.assertNotIn("successes", snap["tasks"])
+        self.assertNotIn("failures", snap["tasks"])
+        self.assertEqual(len(snap["tasks"]["all"]), 2)
+        for task in snap["tasks"]["all"]:
+            self.assertNotIn("started_at", task)
+            for m in task["models"]:
+                self.assertEqual(set(m), {"id", "calls"})
+
+        models = {m["id"]: m for m in snap["ninerouter"]["telemetry"]["models"]}
+        self.assertEqual(models["prov/model-a"]["tasks_ok"], 1)
+        self.assertEqual(models["prov/model-b"]["tasks_ok"], 0)
+        self.assertEqual(models["prov/model-b"]["tasks_fail"], 0)
 
 
 if __name__ == "__main__":

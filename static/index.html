@@ -19,202 +19,277 @@
       <span class="pill pill-muted mono" id="collect-meta">Connecting…</span>
     </div>
     <div class="topbar-right">
-      <span class="meta-text" id="updated-at" aria-live="polite">Updated —</span>
+      <div class="filter-bar" role="group" aria-label="Task time window (applies to KPIs, Work, PRs)">
+        <button type="button" class="chip active" data-window="24h" aria-pressed="true">24h</button>
+        <button type="button" class="chip" data-window="7d" aria-pressed="false">7d</button>
+        <button type="button" class="chip" data-window="30d" aria-pressed="false">30d</button>
+        <button type="button" class="chip" data-window="all" aria-pressed="false">All</button>
+      </div>
+      <span class="meta-text" id="updated-at">Updated —</span>
       <button type="button" class="btn btn-secondary" id="pause-btn" aria-pressed="false">Pause</button>
       <button type="button" class="btn btn-primary" id="refresh-btn">Refresh</button>
     </div>
   </header>
 
+  <nav class="tabbar">
+    <div class="tablist" role="tablist" aria-label="Dashboard views">
+      <button type="button" role="tab" class="tab-btn active" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="panel-overview">Overview</button>
+      <button type="button" role="tab" class="tab-btn" id="tab-fleet" data-tab="fleet" aria-selected="false" aria-controls="panel-fleet" tabindex="-1">Fleet</button>
+      <button type="button" role="tab" class="tab-btn" id="tab-work" data-tab="work" aria-selected="false" aria-controls="panel-work" tabindex="-1">Work</button>
+      <button type="button" role="tab" class="tab-btn" id="tab-prs" data-tab="prs" aria-selected="false" aria-controls="panel-prs" tabindex="-1">PRs</button>
+      <button type="button" role="tab" class="tab-btn" id="tab-models" data-tab="models" aria-selected="false" aria-controls="panel-models" tabindex="-1">Models &amp; Cost</button>
+    </div>
+  </nav>
+
   <main id="main-content" tabindex="-1" class="shell">
     <div id="error-banner" class="alert alert-danger" role="alert" hidden></div>
+    <noscript><p class="alert alert-danger">Hive Watch needs JavaScript to render the live fleet snapshot.</p></noscript>
 
-    <!-- KPI Strip -->
-    <section class="kpi-grid" aria-label="Fleet summary metrics">
-      <article class="kpi-card">
-        <span class="kpi-label">Active Relays</span>
-        <div class="kpi-value-row">
-          <span class="kpi-value" id="kpi-relays">—</span>
-          <span class="pill pill-green" id="kpi-working">— working</span>
-        </div>
-        <span class="kpi-sub" id="kpi-relays-sub">Loading fleet…</span>
-      </article>
-
-      <article class="kpi-card">
-        <span class="kpi-label">9Router Gateway</span>
-        <div class="kpi-value-row">
-          <span class="kpi-value" id="kpi-9r-status">—</span>
-          <span class="pill pill-sky" id="kpi-9r-rate">—</span>
-        </div>
-        <span class="kpi-sub" id="kpi-9r-sub">Checking combo pool…</span>
-      </article>
-
-      <article class="kpi-card">
-        <span class="kpi-label">Connected Hives</span>
-        <div class="kpi-value-row">
-          <span class="kpi-value" id="kpi-hives">—</span>
-          <span class="pill pill-green" id="kpi-hives-health">—</span>
-        </div>
-        <span class="kpi-sub" id="kpi-hives-sub">Across all relays</span>
-      </article>
-
-      <article class="kpi-card">
-        <span class="kpi-label" id="kpi-prs-label">Work Done (24h)</span>
-        <div class="kpi-value-row">
-          <span class="kpi-value" id="kpi-prs">—</span>
-          <span class="pill pill-amber" id="kpi-tasks-ratio">—</span>
-        </div>
-        <span class="kpi-sub" id="kpi-prs-sub">Tasks &amp; PRs in selected window</span>
-      </article>
-    </section>
-
-    <!-- 9Router Token & Cost Usage Strip -->
-    <section class="usage-strip-section" aria-labelledby="h-usage-overview">
-      <div class="usage-strip-header">
-        <h2 id="h-usage-overview">9Router Usage Overview</h2>
-        <div class="pill-segment" role="group" aria-label="Select 9Router usage time window">
-          <button type="button" class="seg-btn active" data-usage-win="today" aria-pressed="true">Today</button>
-          <button type="button" class="seg-btn" data-usage-win="24h" aria-pressed="false">24h</button>
-          <button type="button" class="seg-btn" data-usage-win="7d" aria-pressed="false">7D</button>
-          <button type="button" class="seg-btn" data-usage-win="30d" aria-pressed="false">30D</button>
-          <button type="button" class="seg-btn" data-usage-win="60d" aria-pressed="false">60D</button>
-          <button type="button" class="seg-btn" data-usage-win="all" aria-pressed="false">All</button>
-        </div>
-      </div>
-      <div class="usage-grid">
-        <article class="usage-tile">
-          <span class="usage-label">Total Requests</span>
-          <span class="usage-num mono" id="u-requests">—</span>
+    <!-- ============ OVERVIEW ============ -->
+    <section data-panel="overview" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+      <div class="kpi-grid" role="group" aria-label="Fleet summary metrics">
+        <article class="kpi-card">
+          <span class="kpi-label">Active Relays</span>
+          <div class="kpi-value-row">
+            <span class="kpi-value" id="kpi-relays">—</span>
+            <span class="pill pill-green" id="kpi-working">— working</span>
+          </div>
+          <span class="kpi-sub" id="kpi-relays-sub">Loading fleet…</span>
         </article>
-        <article class="usage-tile">
-          <span class="usage-label">Total Input Tokens</span>
-          <span class="usage-num mono u-orange" id="u-input">—</span>
+
+        <article class="kpi-card">
+          <span class="kpi-label">9Router Gateway</span>
+          <div class="kpi-value-row">
+            <span class="kpi-value" id="kpi-9r-status">—</span>
+            <span class="pill pill-sky" id="kpi-9r-rate">—</span>
+          </div>
+          <span class="kpi-sub" id="kpi-9r-sub">Checking combo pool…</span>
         </article>
-        <article class="usage-tile">
-          <span class="usage-label">Cached Tokens</span>
-          <span class="usage-num mono u-blue" id="u-cached">—</span>
+
+        <article class="kpi-card">
+          <span class="kpi-label">Connected Hives</span>
+          <div class="kpi-value-row">
+            <span class="kpi-value" id="kpi-hives">—</span>
+            <span class="pill pill-green" id="kpi-hives-health">—</span>
+          </div>
+          <span class="kpi-sub" id="kpi-hives-sub">Across all relays</span>
         </article>
-        <article class="usage-tile">
-          <span class="usage-label">Output Tokens</span>
-          <span class="usage-num mono u-green" id="u-output">—</span>
-        </article>
-        <article class="usage-tile">
-          <span class="usage-label">Est. Cost</span>
-          <span class="usage-num mono u-amber" id="u-cost">—</span>
-          <span class="usage-note">Estimated, not actual billing</span>
+
+        <article class="kpi-card">
+          <span class="kpi-label" id="kpi-prs-label">Work Done (24h)</span>
+          <div class="kpi-value-row">
+            <span class="kpi-value" id="kpi-prs">—</span>
+            <span class="pill pill-amber" id="kpi-tasks-ratio">—</span>
+          </div>
+          <span class="kpi-sub" id="kpi-prs-sub">Tasks &amp; PRs in selected window</span>
         </article>
       </div>
-    </section>
 
-    <!-- Work Done Rollup (24h / 7d / 30d / All) -->
-    <section class="card" aria-labelledby="h-work-done">
-      <div class="card-header">
-        <div class="card-title-group">
-          <h2 id="h-work-done">Work Done</h2>
-          <span class="meta-text">Tasks, PRs, and 9Router throughput across time windows</span>
-        </div>
-        <div class="filter-bar" role="group" aria-label="Select work done time window">
-          <button type="button" class="chip active" data-window="24h" aria-pressed="true">24h</button>
-          <button type="button" class="chip" data-window="7d" aria-pressed="false">7d</button>
-          <button type="button" class="chip" data-window="30d" aria-pressed="false">30d</button>
-          <button type="button" class="chip" data-window="all" aria-pressed="false">All</button>
-        </div>
-      </div>
-
-      <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="work-done-caption">
-        <table class="data-table">
-          <caption id="work-done-caption" class="visually-hidden">Work done over 24 hours, 7 days, 30 days, and all time</caption>
-          <thead>
-            <tr>
-              <th scope="col">Window</th>
-              <th scope="col">Tasks (OK / Fail)</th>
-              <th scope="col">Task Rate</th>
-              <th scope="col">PRs Opened</th>
-              <th scope="col">PR Breakdown</th>
-              <th scope="col" class="num">LLM Requests</th>
-              <th scope="col" class="num">LLM Tokens</th>
-            </tr>
-          </thead>
-          <tbody id="work-done-body">
-            <tr><td colspan="7" class="empty-cell">Loading work history…</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- Top Bento Row: 9Router Telemetry + Live Relay Fleet -->
-    <div class="bento-grid">
-      <section class="card" aria-labelledby="h-9router">
+      <section class="card attention-card" aria-labelledby="h-attention">
         <div class="card-header">
           <div class="card-title-group">
-            <h2 id="h-9router">9Router &amp; Free Models</h2>
-            <span class="pill pill-muted mono" id="nr-combo-pill">hive-free</span>
+            <h2 id="h-attention">Needs Attention</h2>
+            <span class="count-badge" id="attention-badge">—</span>
           </div>
-          <span class="meta-text" id="nr-window-meta">Last 1h</span>
+          <span class="meta-text" id="attention-summary">Checking…</span>
+        </div>
+        <div id="attention-list" class="attention-list">
+          <p class="empty-cell">Loading…</p>
+        </div>
+      </section>
+
+        <section class="card" aria-labelledby="h-throughput">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 id="h-throughput">Task Throughput</h2>
+            </div>
+            <span class="meta-text" id="spark-summary"></span>
+          </div>
+          <div id="spark-wrap" class="spark-wrap">
+            <p class="empty-cell">Loading…</p>
+          </div>
+        </section>
+
+      <div class="bento-grid">
+        <section class="card" aria-labelledby="h-recent-failures">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 id="h-recent-failures">Recent Failures</h2>
+            </div>
+            <button type="button" class="btn btn-secondary" id="view-failures-btn">All tasks</button>
+          </div>
+          <div id="recent-failures-list" class="simple-list">
+            <p class="empty-cell">Loading…</p>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="h-recent-successes">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 id="h-recent-successes">Recent Successes</h2>
+            </div>
+            <button type="button" class="btn btn-secondary" id="view-successes-btn">All tasks</button>
+          </div>
+          <div id="recent-successes-list" class="simple-list">
+            <p class="empty-cell">Loading…</p>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ============ FLEET ============ -->
+    <section data-panel="fleet" id="panel-fleet" role="tabpanel" aria-labelledby="tab-fleet" hidden>
+      <div class="bento-grid">
+        <section class="card" aria-labelledby="h-relays">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 id="h-relays">Live Relay Fleet</h2>
+              <span class="count-badge" id="relay-count-badge">0</span>
+            </div>
+            <div class="filter-bar" role="group" aria-label="Filter relays by state">
+              <button type="button" class="chip active" data-relay-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="chip" data-relay-filter="working" aria-pressed="false">Working</button>
+              <button type="button" class="chip" data-relay-filter="waiting" aria-pressed="false">Waiting</button>
+              <button type="button" class="chip" data-relay-filter="error" aria-pressed="false">Error</button>
+            </div>
+          </div>
+
+          <div class="search-row">
+            <label for="relay-search" class="visually-hidden">Filter relays by name or task</label>
+            <input id="relay-search" type="search" class="search-input" placeholder="Search relay name, repo, or issue…">
+          </div>
+
+          <div class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="relays-table-caption">
+            <table class="data-table">
+              <caption id="relays-table-caption" class="visually-hidden">Contributor relay containers</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Relay</th>
+                  <th scope="col">Hives</th>
+                  <th scope="col">Status / Active Task</th>
+                  <th scope="col" class="num col-optional">Sub</th>
+                </tr>
+              </thead>
+              <tbody id="relays-body">
+                <tr><td colspan="4" class="empty-cell">Loading relays…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="h-hives">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 id="h-hives">Hives &amp; Queues</h2>
+            </div>
+          </div>
+          <div id="panel-hives" class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="hives-table-caption">
+            <table class="data-table">
+              <caption id="hives-table-caption" class="visually-hidden">Subscribed hives and queue status</caption>
+              <thead>
+                <tr>
+                  <th scope="col">#</th>
+                  <th scope="col">Hive</th>
+                  <th scope="col">Link</th>
+                  <th scope="col">Queue</th>
+                </tr>
+              </thead>
+              <tbody id="hives-body">
+                <tr><td colspan="4" class="empty-cell">Loading hives…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ============ WORK ============ -->
+    <section data-panel="work" id="panel-work" role="tabpanel" aria-labelledby="tab-work" hidden>
+      <section class="card" aria-labelledby="h-work-done">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 id="h-work-done">Work Done</h2>
+            <span class="meta-text">Tasks, PRs, and 9Router throughput across time windows — click a row to select its window</span>
+          </div>
         </div>
 
-        <div class="nr-meta-row" id="nr-meta-row"></div>
-
-        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="nr-table-caption">
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="work-done-caption">
           <table class="data-table">
-            <caption id="nr-table-caption" class="visually-hidden">9Router model telemetry</caption>
+            <caption id="work-done-caption" class="visually-hidden">Work done over 24 hours, 7 days, 30 days, and all time</caption>
             <thead>
               <tr>
-                <th scope="col">Model</th>
-                <th scope="col">Provider</th>
-                <th scope="col" class="num">OK</th>
-                <th scope="col" class="num">Fail</th>
-                <th scope="col">Tasks</th>
-                <th scope="col" class="num">PRs</th>
-                <th scope="col">Success Rate</th>
+                <th scope="col">Window</th>
+                <th scope="col">Tasks (OK / Fail)</th>
+                <th scope="col">Task Rate</th>
+                <th scope="col">PRs Opened</th>
+                <th scope="col" class="col-optional">PR Breakdown</th>
+                <th scope="col" class="num col-optional">LLM Requests</th>
+                <th scope="col" class="num">LLM Tokens</th>
               </tr>
             </thead>
-            <tbody id="nr-models-body">
-              <tr><td colspan="7" class="empty-cell">Loading 9Router telemetry…</td></tr>
+            <tbody id="work-done-body">
+              <tr><td colspan="7" class="empty-cell">Loading work history…</td></tr>
             </tbody>
           </table>
         </div>
       </section>
 
-      <section class="card" aria-labelledby="h-relays">
+      <section class="card" aria-labelledby="h-detailed-tasks">
         <div class="card-header">
           <div class="card-title-group">
-            <h2 id="h-relays">Live Relay Fleet</h2>
-            <span class="count-badge" id="relay-count-badge">0</span>
+            <h2 id="h-detailed-tasks">Detailed Tasks</h2>
+            <span class="count-badge" id="detailed-tasks-badge">0</span>
+            <div class="filter-bar" role="group" aria-label="Switch Detailed Tasks view">
+              <button type="button" class="chip active" data-task-view="table" aria-pressed="true">Table</button>
+              <button type="button" class="chip" data-task-view="by_repo" aria-pressed="false">By Repo</button>
+            </div>
+            <button type="button" class="btn btn-secondary" id="copy-digest-btn" hidden>Copy Markdown</button>
           </div>
-          <div class="filter-bar" role="group" aria-label="Filter relays by state">
-            <button type="button" class="chip active" data-relay-filter="all" aria-pressed="true">All</button>
-            <button type="button" class="chip" data-relay-filter="working" aria-pressed="false">Working</button>
-            <button type="button" class="chip" data-relay-filter="waiting" aria-pressed="false">Waiting</button>
-            <button type="button" class="chip" data-relay-filter="error" aria-pressed="false">Error</button>
+          <div class="filter-bar" role="group" aria-label="Filter detailed tasks by GitHub status">
+            <button type="button" class="chip active" data-task-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="chip" data-task-filter="pr_open" aria-pressed="false">PR Open</button>
+            <button type="button" class="chip" data-task-filter="pr_draft" aria-pressed="false">PR Draft</button>
+            <button type="button" class="chip" data-task-filter="pr_merged" aria-pressed="false">PR Merged</button>
+            <button type="button" class="chip" data-task-filter="pr_closed" aria-pressed="false">PR Closed</button>
+            <button type="button" class="chip" data-task-filter="comment" aria-pressed="false">Comment</button>
+            <button type="button" class="chip" data-task-filter="failure" aria-pressed="false">Failure</button>
+            <button type="button" class="chip" data-task-filter="cancelled" aria-pressed="false">Cancelled</button>
           </div>
         </div>
 
         <div class="search-row">
-          <label for="relay-search" class="visually-hidden">Filter relays by name or task</label>
-          <input id="relay-search" type="search" class="search-input" placeholder="Search relay name, repo, or issue…">
+          <label for="task-search" class="visually-hidden">Search tasks by repo, issue, relay, model, or GitHub status</label>
+          <input id="task-search" type="search" class="search-input" placeholder="Search tasks by repo, issue #, PR, relay, model, status, or hive…">
         </div>
 
-        <div class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="relays-table-caption">
+        <div id="detailed-tasks-table-wrap" class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="detailed-tasks-caption">
           <table class="data-table">
-            <caption id="relays-table-caption" class="visually-hidden">Contributor relay containers</caption>
+            <caption id="detailed-tasks-caption" class="visually-hidden">Detailed list of completed relay tasks</caption>
             <thead>
               <tr>
+                <th scope="col">Ended</th>
+                <th scope="col" class="col-optional">Duration</th>
+                <th scope="col">GitHub Status</th>
+                <th scope="col" class="col-optional">Kind</th>
                 <th scope="col">Relay</th>
-                <th scope="col">Hives</th>
-                <th scope="col">Status / Active Task</th>
-                <th scope="col" class="num">Sub</th>
+                <th scope="col" class="col-optional">Provider</th>
+                <th scope="col">Model(s)</th>
+                <th scope="col" class="num col-optional">Calls</th>
+                <th scope="col">Task / PR</th>
               </tr>
             </thead>
-            <tbody id="relays-body">
-              <tr><td colspan="4" class="empty-cell">Loading relays…</td></tr>
+            <tbody id="detailed-tasks-body">
+              <tr><td colspan="9" class="empty-cell">Loading tasks…</td></tr>
             </tbody>
           </table>
         </div>
-      </section>
-    </div>
 
-    <!-- Bottom Bento Row: PRs Progress + Hives & Recent Tasks -->
-    <div class="bento-grid">
+        <div id="detailed-tasks-by-repo" class="repo-digest" hidden></div>
+      </section>
+    </section>
+
+    <!-- ============ PRS ============ -->
+    <section data-panel="prs" id="panel-prs" role="tabpanel" aria-labelledby="tab-prs" hidden>
       <section class="card" aria-labelledby="h-prs">
         <div class="card-header">
           <div class="card-title-group">
@@ -233,113 +308,80 @@
           <p class="empty-cell">Loading PRs…</p>
         </div>
       </section>
+    </section>
 
-      <section class="card" aria-labelledby="h-hives-tasks">
-        <div class="card-header">
-          <div class="card-title-group">
-            <h2 id="h-hives-tasks">Hives &amp; Recent Tasks</h2>
-          </div>
-          <div class="filter-bar" role="group" aria-label="Switch between Hives and Recent Tasks">
-            <button type="button" class="chip active" data-right-tab="hives" aria-pressed="true">Hives</button>
-            <button type="button" class="chip" data-right-tab="successes" aria-pressed="false">Successes</button>
-            <button type="button" class="chip" data-right-tab="failures" aria-pressed="false">Failures</button>
+    <!-- ============ MODELS & COST ============ -->
+    <section data-panel="models" id="panel-models" role="tabpanel" aria-labelledby="tab-models" hidden>
+      <section class="usage-strip-section" aria-labelledby="h-usage-overview">
+        <div class="usage-strip-header">
+          <h2 id="h-usage-overview">9Router Usage Overview (from usage database)</h2>
+          <div class="pill-segment" role="group" aria-label="Select 9Router usage time window">
+            <button type="button" class="seg-btn active" data-usage-win="today" aria-pressed="true">Today</button>
+            <button type="button" class="seg-btn" data-usage-win="24h" aria-pressed="false">24h</button>
+            <button type="button" class="seg-btn" data-usage-win="7d" aria-pressed="false">7D</button>
+            <button type="button" class="seg-btn" data-usage-win="30d" aria-pressed="false">30D</button>
+            <button type="button" class="seg-btn" data-usage-win="60d" aria-pressed="false">60D</button>
+            <button type="button" class="seg-btn" data-usage-win="all" aria-pressed="false">All</button>
           </div>
         </div>
-
-        <div id="panel-hives" class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="hives-table-caption">
-          <table class="data-table">
-            <caption id="hives-table-caption" class="visually-hidden">Subscribed hives and queue status</caption>
-            <thead>
-              <tr>
-                <th scope="col">#</th>
-                <th scope="col">Hive</th>
-                <th scope="col">Link</th>
-                <th scope="col">Queue</th>
-              </tr>
-            </thead>
-            <tbody id="hives-body">
-              <tr><td colspan="4" class="empty-cell">Loading hives…</td></tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div id="panel-tasks" class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="tasks-table-caption" hidden>
-          <table class="data-table">
-            <caption id="tasks-table-caption" class="visually-hidden">Recent task runs</caption>
-            <thead>
-              <tr>
-                <th scope="col">When</th>
-                <th scope="col">Outcome</th>
-                <th scope="col">Relay</th>
-                <th scope="col">Model</th>
-                <th scope="col">Task</th>
-              </tr>
-            </thead>
-            <tbody id="tasks-body">
-              <tr><td colspan="5" class="empty-cell">No tasks recorded</td></tr>
-            </tbody>
-          </table>
+        <div class="usage-grid">
+          <article class="usage-tile">
+            <span class="usage-label">Total Requests</span>
+            <span class="usage-num mono" id="u-requests">—</span>
+          </article>
+          <article class="usage-tile">
+            <span class="usage-label">Total Input Tokens</span>
+            <span class="usage-num mono u-orange" id="u-input">—</span>
+          </article>
+          <article class="usage-tile">
+            <span class="usage-label">Cached Tokens</span>
+            <span class="usage-num mono u-blue" id="u-cached">—</span>
+          </article>
+          <article class="usage-tile">
+            <span class="usage-label">Output Tokens</span>
+            <span class="usage-num mono u-green" id="u-output">—</span>
+          </article>
+          <article class="usage-tile">
+            <span class="usage-label">Est. Cost</span>
+            <span class="usage-num mono u-amber" id="u-cost">—</span>
+            <span class="usage-note">Estimated, not actual billing</span>
+          </article>
         </div>
       </section>
-    </div>
 
-    <!-- Full-Width Detailed Tasks List -->
-    <section class="card" aria-labelledby="h-detailed-tasks">
-      <div class="card-header">
-        <div class="card-title-group">
-          <h2 id="h-detailed-tasks">Detailed Tasks</h2>
-          <span class="count-badge" id="detailed-tasks-badge">0</span>
-          <div class="filter-bar" role="group" aria-label="Switch Detailed Tasks view">
-            <button type="button" class="chip active" data-task-view="table" aria-pressed="true">Table</button>
-            <button type="button" class="chip" data-task-view="by_repo" aria-pressed="false">By Repo</button>
+      <section class="card" aria-labelledby="h-9router">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 id="h-9router">9Router &amp; Free Models</h2>
+            <span class="pill pill-muted mono" id="nr-combo-pill">hive-free</span>
           </div>
-          <button type="button" class="btn btn-secondary" id="copy-digest-btn" hidden>Copy Markdown</button>
+          <span class="meta-text" id="nr-window-meta">Logged requests, last 24h</span>
         </div>
-        <div class="filter-bar" role="group" aria-label="Filter detailed tasks by timeframe and GitHub status">
-          <button type="button" class="chip active" data-window="24h" aria-pressed="true">24h</button>
-          <button type="button" class="chip" data-window="7d" aria-pressed="false">7d</button>
-          <button type="button" class="chip" data-window="30d" aria-pressed="false">30d</button>
-          <button type="button" class="chip" data-window="all" aria-pressed="false">All</button>
-          <span class="meta-text" aria-hidden="true">|</span>
-          <button type="button" class="chip active" data-task-filter="all" aria-pressed="true">All</button>
-          <button type="button" class="chip" data-task-filter="pr_open" aria-pressed="false">PR Open</button>
-          <button type="button" class="chip" data-task-filter="pr_draft" aria-pressed="false">PR Draft</button>
-          <button type="button" class="chip" data-task-filter="pr_merged" aria-pressed="false">PR Merged</button>
-          <button type="button" class="chip" data-task-filter="pr_closed" aria-pressed="false">PR Closed</button>
-          <button type="button" class="chip" data-task-filter="comment" aria-pressed="false">Comment</button>
-          <button type="button" class="chip" data-task-filter="failure" aria-pressed="false">Failure</button>
-          <button type="button" class="chip" data-task-filter="cancelled" aria-pressed="false">Cancelled</button>
+
+        <div class="nr-meta-row" id="nr-meta-row"></div>
+
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="nr-table-caption">
+          <table class="data-table">
+            <caption id="nr-table-caption" class="visually-hidden">9Router per-model logged requests and cost, last 24 hours</caption>
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+                <th scope="col" class="col-optional">Provider</th>
+                <th scope="col" class="num">Req 24h</th>
+                <th scope="col" class="num col-optional">Req 1h</th>
+                <th scope="col" class="num col-optional">Tokens 24h</th>
+                <th scope="col" class="num col-optional">Cost 24h</th>
+                <th scope="col">Tasks</th>
+                <th scope="col" class="num">PRs</th>
+              </tr>
+            </thead>
+            <tbody id="nr-models-body">
+              <tr><td colspan="8" class="empty-cell">Loading 9Router telemetry…</td></tr>
+            </tbody>
+          </table>
         </div>
-      </div>
-
-      <div class="search-row">
-        <label for="task-search" class="visually-hidden">Search tasks by repo, issue, relay, model, or GitHub status</label>
-        <input id="task-search" type="search" class="search-input" placeholder="Search tasks by repo, issue #, PR, relay, model, status, or hive…">
-      </div>
-
-      <div id="detailed-tasks-table-wrap" class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="detailed-tasks-caption">
-        <table class="data-table">
-          <caption id="detailed-tasks-caption" class="visually-hidden">Detailed list of completed relay tasks</caption>
-          <thead>
-            <tr>
-              <th scope="col">Ended</th>
-              <th scope="col">Duration</th>
-              <th scope="col">GitHub Status</th>
-              <th scope="col">Kind</th>
-              <th scope="col">Relay</th>
-              <th scope="col">Provider</th>
-              <th scope="col">Model(s)</th>
-              <th scope="col" class="num">Calls</th>
-              <th scope="col">Task / PR</th>
-            </tr>
-          </thead>
-          <tbody id="detailed-tasks-body">
-            <tr><td colspan="9" class="empty-cell">Loading tasks…</td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div id="detailed-tasks-by-repo" class="repo-digest" hidden></div>
+        <p class="meta-text">Requests = calls logged by 9Router usage history (successful completions). Failover attempts are not recorded there, so no success rate is shown. Task/PR counts tally exact per-relay-key attribution only.</p>
+      </section>
     </section>
   </main>
 
@@ -351,6 +393,7 @@
     <div id="dialog-body" class="modal-body"></div>
   </dialog>
 
+  <span id="sr-status" class="visually-hidden" role="status"></span>
   <script src="/app.js" defer></script>
 </body>
 </html>

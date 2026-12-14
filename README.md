@@ -4,11 +4,27 @@ Real-time, read-only monitoring dashboard for **Hive Contributor** agent fleets 
 
 ## Features
 
-- **Fleet Overview (40+ relays)**: Single-pass parallel Docker inspection with search, state filter pills (`All`, `Working`, `Waiting`, `Error`), active GitHub issue links, subagent counts, and one-click `tmux attach` command inspection.
-- **9Router & Free-Model Telemetry**: Live `/api/health` latency, active combo pool (`hive-free`), per-model success/failover counts, success-rate bars, average response latency, and Headroom error detection.
-- **Hives & Queue Matrix**: Aggregated readiness (`connected N/M`, `discovery-unavailable`) and queue state across all subscribed hives, resolved via the Hive registry.
-- **PRs Progress & Recent Tasks**: Tracks Hive-authored PRs (grouped by Needs Attention, Open, Merged, Closed) plus recent task successes and failures across the fleet.
-- **Zero-dependency Python 3.12 backend**: Cached background polling (`<5ms` API responses), strict CSP & security headers, read-only by design.
+- **Attention-first Overview**: KPIs, a Needs Attention strip (error relays, disconnected hives, gateway/Headroom down, labelled PRs, failure spikes, stale snapshot), an hourly throughput sparkline (OK/failure buckets derived from `tasks.all`), and recent failures + recent successes above the fold — the first screen answers "does anything need me?"
+- **Tabbed views**: Overview, Fleet, Work, PRs, and Models & Cost, with one global task window (24h / 7d / 30d / all) and shareable `#tab=<tab>&window=<window>` URLs. Fleet keeps relay search, state filter pills (`All`, `Working`, `Waiting`, `Error`), active issue links, subagent counts, `tmux attach` inspection, and the hives readiness matrix (`connected N/M`, `discovery-unavailable`).
+- **DB-backed per-model usage**: `ninerouter.model_usage` rows (`{id, provider, requests_24h, requests_1h, tokens_24h, est_cost_24h, last_seen}`) come from the 9Router `usageHistory` table — real requests/tokens/cost per model. No success rate is fabricated from it: `usageHistory` logs successful calls only, so there is no honest denominator.
+- **Honest model attribution**: per-task/PR model tallies count `exact` attributions only. Shared-pool window counts are labelled `~` with a `pool` pill — they are pool-wide activity during the task window, not that task's own calls.
+- **ETag polling & cached snapshot**: the background collector caches the snapshot; `/api/snapshot` serves the cached copy with an `ETag`, and clients sending `If-None-Match` get a `304` on unchanged polls (no re-render).
+- **Zero-dependency Python 3.12 backend**: stdlib only, vanilla JS, no build step, strict CSP & security headers, read-only by design.
+
+### Per-relay 9Router keys (exact attribution)
+
+Create one API key per relay in 9Router, named exactly like its container (e.g. `hive-omp-relay-1`), and use that key in that relay. When a key's name equals the relay name, attribution for that relay switches from shared-pool window to `exact`, and its calls start tallying per-model task/PR stats. Until then, every relay shares the pool key, counts are pool totals, and the UI labels them `~ pool`.
+
+## Snapshot API (`/api/snapshot`)
+
+`GET /api/snapshot` returns an `ETag` header (local server and Worker alike); send it back as `If-None-Match` to receive `304 Not Modified` when nothing changed. **Breaking change for snapshot consumers** — the slimmed snapshot no longer includes:
+
+- `prs.groups` — removed; clients derive Needs Attention / Open / Merged / Closed groupings from `prs.items`.
+- `tasks.successes` / `tasks.failures` — removed; derive from `tasks.all` (filter by `outcome`).
+- `models[].tokens` — per-model entries are now `{id, calls}` only.
+- task `started_at` — entries in `tasks.all` no longer carry it (use `ended_at` / `duration_sec`).
+
+New: `ninerouter.model_usage` — per-model `{id, provider, requests_24h, requests_1h, tokens_24h, est_cost_24h, last_seen}` rows aggregated from `usageHistory` (combo-scoped when the combo's models are known).
 
 ## Security Model (Cloudflare Tunnel + Access)
 
@@ -37,7 +53,7 @@ docker run -d --name hive-watch \
   hive-watch:latest
 ```
 
-See [`.env.example`](.env.example) for all configuration options.
+Mounting the 9Router DB read-only (as above) enables the DB-backed `model_usage` telemetry; without it, the Models & Cost tab falls back to log-window counts. See [`.env.example`](.env.example) for all configuration options.
 
 ## Cloudflare Workers + Durable Object Mode (Recommended)
 

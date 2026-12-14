@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import mimetypes
 import signal
@@ -39,10 +41,37 @@ def make_handler(config: Config, collector: Collector) -> type[BaseHTTPRequestHa
 
         def _send_json(self, status: int, payload: dict[str, Any], extra: dict[str, str] | None = None) -> None:
             body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            self.send_response(status)
-            headers = {"Cache-Control": "no-store"}
+            etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+            if status == 200 and self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self._send_common_headers("application/json; charset=utf-8", 0, {"ETag": etag, "Cache-Control": "no-store", "Vary": "Accept-Encoding"})
+                self.end_headers()
+                return
+            headers = {"Cache-Control": "no-store", "Vary": "Accept-Encoding"}
+            if status == 200:
+                headers["ETag"] = etag
             if extra:
                 headers.update(extra)
+            accept_gzip = False
+            for part in (self.headers.get("Accept-Encoding") or "").split(","):
+                token, _, params = part.partition(";")
+                if token.strip().lower() != "gzip":
+                    continue
+                quality = 1.0
+                for param in params.split(";"):
+                    k, sep, v = param.partition("=")
+                    if sep and k.strip().lower() == "q":
+                        try:
+                            quality = float(v.strip())
+                        except ValueError:
+                            quality = 0.0
+                if quality > 0:
+                    accept_gzip = True
+                    break
+            if accept_gzip and len(body) > 256:
+                body = gzip.compress(body, mtime=0)
+                headers["Content-Encoding"] = "gzip"
+            self.send_response(status)
             self._send_common_headers("application/json; charset=utf-8", len(body), headers)
             self.end_headers()
             self.wfile.write(body)

@@ -80,7 +80,20 @@ act_path = Path("/home/dev/.config/hive/relay-activity.jsonl")
 activity = []
 if act_path.exists():
     try:
-        for line in act_path.read_text(errors="replace").splitlines():
+        with act_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            tail_bytes = 1000000
+            offset = max(0, size - tail_bytes)
+            fh.seek(offset)
+            if offset > 0:
+                fh.seek(offset - 1)
+                at_line_start = fh.read(1) == b"\n"
+                fh.seek(offset)
+                if not at_line_start:
+                    fh.readline()  # discard partial first line
+            lines = fh.read().decode(errors="replace").splitlines()
+        for line in lines:
             try:
                 d = json.loads(line)
                 if d.get("outcome"):
@@ -331,36 +344,6 @@ def aggregate_hives(relays: list[dict[str, Any]], registry_names: dict[str, str]
     return result
 
 
-def classify_prs(prs: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """Group PRs into dashboard sections inspired by the Hive PR progress board."""
-    groups: dict[str, list[dict[str, Any]]] = {
-        "open_needs_attention": [],
-        "open_draft": [],
-        "open_active": [],
-        "merged": [],
-        "closed": [],
-    }
-    for pr in prs:
-        state = (pr.get("state") or "").lower()
-        is_draft = bool(pr.get("draft")) or state == "draft"
-        labels = [str(lbl).lower() for lbl in pr.get("labels") or []]
-        if state == "merged":
-            groups["merged"].append(pr)
-        elif state == "closed":
-            groups["closed"].append(pr)
-        elif is_draft:
-            groups["open_draft"].append(pr)
-        elif any(
-            key in lbl
-            for lbl in labels
-            for key in ("changes-requested", "needs-decision", "blocked", "action-needed")
-        ):
-            groups["open_needs_attention"].append(pr)
-        else:
-            groups["open_active"].append(pr)
-    return groups
-
-
 def resolve_task_github_status(task: dict[str, Any], prs: list[dict[str, Any]]) -> dict[str, Any]:
     """Determine GitHub artifact type & state for a completed relay task.
 
@@ -427,6 +410,28 @@ def resolve_task_github_status(task: dict[str, Any], prs: list[dict[str, Any]]) 
     return {"gh_status": "comment", "gh_label": "Issue Comment", "pr_ref": None, "pr_url": None}
 
 
+def build_usage_index(
+    usage_rows: list[tuple[float, str, str, int]],
+    key_to_relay: dict[str, str],
+) -> dict[str, Any]:
+    """Precompute bisect timestamps and relay->keys once per refresh.
+
+    usage_rows must be sorted by timestamp ascending (collector loads them so).
+    """
+    keys_by_relay: dict[str, set[str]] = {}
+    for key, name in key_to_relay.items():
+        keys_by_relay.setdefault(name, set()).add(key)
+    return {
+        "timestamps": [r[0] for r in usage_rows],
+        "keys_by_relay": keys_by_relay,
+    }
+
+
+def _slim_models(models: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Snapshot model entries: id+calls only (tokens stay internal)."""
+    return [{"id": m["id"], "calls": m["calls"]} for m in (models or [])]
+
+
 def attribute_task_models(
     usage_rows: list[tuple[float, str, str, int]],
     key_to_relay: dict[str, str],
@@ -434,6 +439,7 @@ def attribute_task_models(
     started_at: str | None,
     ended_at: str | None = None,
     fallback_model: str = "",
+    index: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve actual upstream 9Router model(s) used during a relay task window.
 
@@ -457,11 +463,14 @@ def attribute_task_models(
     t_start = start_dt.timestamp()
     t_end = max(t_start, end_dt.timestamp())
 
-    timestamps = [r[0] for r in usage_rows]
+    if index is not None:
+        timestamps = index["timestamps"]
+        relay_keys = index["keys_by_relay"].get(relay_name, set())
+    else:
+        timestamps = [r[0] for r in usage_rows]
+        relay_keys = {k for k, name in key_to_relay.items() if name == relay_name}
     lo = bisect.bisect_left(timestamps, t_start)
     hi = bisect.bisect_right(timestamps, t_end)
-
-    relay_keys = {k for k, name in key_to_relay.items() if name == relay_name}
     mode = "exact" if relay_keys else "window"
 
     calls_by_model: Counter[str] = Counter()
@@ -500,6 +509,7 @@ def attribute_pr_models(
     runs: list[dict[str, Any]],
     usage_rows: list[tuple[float, str, str, int]],
     key_to_relay: dict[str, str],
+    index: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attribute upstream 9Router model(s) to a Hive PR.
 
@@ -543,6 +553,7 @@ def attribute_pr_models(
             win_start,
             pr.get("created_at"),
             fallback_model="",
+            index=index,
         )
         return {
             "primary_model": attr["primary_model"],
@@ -614,6 +625,124 @@ def compute_work_done(
     return out
 
 
+def _iso_ms(value: dt.datetime) -> str:
+    return value.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+_CACHED_TOKENS_SQL = (
+    "COALESCE(json_extract(tokens, '$.cached_tokens'), "
+    "json_extract(tokens, '$.cache_read_input_tokens'), 0)"
+)
+
+
+def query_llm_windows(con: sqlite3.Connection, now: dt.datetime) -> dict[str, dict[str, Any]]:
+    """All usage windows in one conditional-sum pass over usageHistory."""
+    cutoffs: list[tuple[str, str | None]] = [
+        ("today", _iso_ms(now.replace(hour=0, minute=0, second=0, microsecond=0))),
+        ("24h", _iso_ms(now - dt.timedelta(hours=24))),
+        ("7d", _iso_ms(now - dt.timedelta(days=7))),
+        ("30d", _iso_ms(now - dt.timedelta(days=30))),
+        ("60d", _iso_ms(now - dt.timedelta(days=60))),
+        ("all", None),
+    ]
+    metrics = [
+        ("requests", "1"),
+        ("input_tokens", "COALESCE(promptTokens, 0)"),
+        ("cached_tokens", _CACHED_TOKENS_SQL),
+        ("output_tokens", "COALESCE(completionTokens, 0)"),
+        ("est_cost", "COALESCE(cost, 0.0)"),
+    ]
+    cols: list[str] = []
+    params: list[str] = []
+    for key, cutoff in cutoffs:
+        for _name, expr in metrics:
+            if cutoff is None:
+                cols.append(f"SUM({expr})")
+            else:
+                cols.append(f"SUM(CASE WHEN timestamp >= ? THEN {expr} ELSE 0 END)")
+                params.append(cutoff)
+    row = con.execute(f"SELECT {', '.join(cols)} FROM usageHistory", params).fetchone()
+    out: dict[str, dict[str, Any]] = {}
+    idx = 0
+    for key, _cutoff in cutoffs:
+        vals: dict[str, Any] = {}
+        for name, _expr in metrics:
+            vals[name] = row[idx] if row else 0
+            idx += 1
+        vals["requests"] = int(vals["requests"] or 0)
+        vals["input_tokens"] = int(vals["input_tokens"] or 0)
+        vals["cached_tokens"] = int(vals["cached_tokens"] or 0)
+        vals["output_tokens"] = int(vals["output_tokens"] or 0)
+        vals["tokens"] = vals["input_tokens"] + vals["output_tokens"]
+        vals["est_cost"] = round(float(vals["est_cost"] or 0.0), 2)
+        out[key] = vals
+    return out
+
+
+def query_model_usage(
+    con: sqlite3.Connection, configured_models: list[str], now: dt.datetime
+) -> list[dict[str, Any]]:
+    """Per-model 24h usage from usageHistory. Combo-scoped when models are known.
+
+    usageHistory only logs successful calls (status='ok'), so this reports
+    volume/cost — never a success rate.
+    """
+    c24 = _iso_ms(now - dt.timedelta(hours=24))
+    c1h = _iso_ms(now - dt.timedelta(hours=1))
+    found: dict[str, dict[str, Any]] = {}
+    for prov, model, req24, req1h, tokens, cost, last_seen in con.execute(
+        f"""
+        SELECT provider, model, COUNT(*),
+               SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
+               SUM(COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)),
+               SUM(COALESCE(cost, 0.0)), MAX(timestamp)
+        FROM usageHistory WHERE timestamp >= ? GROUP BY provider, model
+        """,
+        (c1h, c24),
+    ):
+        if not model:
+            continue
+        full_id = f"{prov}/{model}" if prov else str(model)
+        row = {
+            "id": full_id,
+            "provider": str(prov) if prov else (full_id.split("/", 1)[0] if "/" in full_id else "unknown"),
+            "requests_24h": int(req24 or 0),
+            "requests_1h": int(req1h or 0),
+            "tokens_24h": int(tokens or 0),
+            "est_cost_24h": round(float(cost or 0.0), 2),
+            "last_seen": last_seen,
+        }
+        existing = found.get(full_id)
+        if existing is None:
+            found[full_id] = row
+        else:
+            existing["requests_24h"] += row["requests_24h"]
+            existing["requests_1h"] += row["requests_1h"]
+            existing["tokens_24h"] += row["tokens_24h"]
+            existing["est_cost_24h"] = round(existing["est_cost_24h"] + row["est_cost_24h"], 2)
+            if (row["last_seen"] or "") > (existing["last_seen"] or ""):
+                existing["last_seen"] = row["last_seen"]
+    if configured_models:
+        order = {mid: i for i, mid in enumerate(configured_models)}
+        rows: list[dict[str, Any]] = []
+        for mid in configured_models:
+            rows.append(
+                found.get(mid)
+                or {
+                    "id": mid,
+                    "provider": mid.split("/", 1)[0] if "/" in mid else "unknown",
+                    "requests_24h": 0,
+                    "requests_1h": 0,
+                    "tokens_24h": 0,
+                    "est_cost_24h": 0.0,
+                    "last_seen": None,
+                }
+            )
+        rows.sort(key=lambda r: (-r["requests_24h"], order.get(r["id"], 0)))
+        return rows
+    return sorted(found.values(), key=lambda r: (-r["requests_24h"], r["id"]))
+
+
 class Collector:
     """Thread-safe background collector with in-memory snapshot caching."""
 
@@ -659,7 +788,7 @@ class Collector:
     def _discover_docker_relays(self) -> list[tuple[str, str]]:
         try:
             res = subprocess.run(
-                ["docker", "ps", "-a", "--format", "{{.Image}}\t{{.Names}}\t{{.State}}"],
+                ["docker", "ps", "-a", "--format", "{{.Image}}\t{{.Names}}\t{{.State}}\t{{.Status}}"],
                 capture_output=True,
                 text=True,
                 timeout=8,
@@ -672,9 +801,11 @@ class Collector:
         managed = self.config.hive_managed_prefix
         for line in res.stdout.splitlines():
             parts = line.split("\t")
-            if len(parts) != 3:
+            if len(parts) != 4:
                 continue
-            image, name, state = parts
+            image, name, state, status = parts
+            if state == "exited" and status.startswith("Exited (0)"):
+                continue
             if image == prefix or image.startswith(prefix + ":") or image.startswith(prefix + "@"):
                 if state == "running" or (managed and name.startswith(managed)):
                     found[name] = state
@@ -717,6 +848,7 @@ class Collector:
             "active_providers": None,
             "log_window": self.config.ninerouter_log_since,
             "telemetry": parse_9router_logs(""),
+            "model_usage": [],
         }
         if not self.config.ninerouter_url:
             info["status"] = "disabled"
@@ -777,50 +909,9 @@ class Collector:
                     if p_row:
                         info["active_providers"] = int(p_row[0])
                     now_utc = dt.datetime.now(dt.timezone.utc)
-                    c_today = now_utc.replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                    c24 = (now_utc - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                    c7 = (now_utc - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                    c30 = (now_utc - dt.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                    c60 = (now_utc - dt.timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-
-                    def _q_window(since_iso: str | None) -> dict[str, Any]:
-                        where = "WHERE timestamp >= ?" if since_iso else ""
-                        params = (since_iso,) if since_iso else ()
-                        r_w = con.execute(
-                            f"""
-                            SELECT
-                                COUNT(*),
-                                COALESCE(SUM(COALESCE(promptTokens, 0)), 0),
-                                COALESCE(SUM(COALESCE(json_extract(tokens, '$.cached_tokens'), json_extract(tokens, '$.cache_read_input_tokens'), 0)), 0),
-                                COALESCE(SUM(COALESCE(completionTokens, 0)), 0),
-                                COALESCE(SUM(COALESCE(cost, 0.0)), 0.0)
-                            FROM usageHistory
-                            {where}
-                            """,
-                            params,
-                        ).fetchone()
-                        reqs = int(r_w[0] or 0)
-                        inp = int(r_w[1] or 0)
-                        cached = int(r_w[2] or 0)
-                        outp = int(r_w[3] or 0)
-                        est_cost = round(float(r_w[4] or 0.0), 2)
-                        return {
-                            "requests": reqs,
-                            "input_tokens": inp,
-                            "cached_tokens": cached,
-                            "output_tokens": outp,
-                            "tokens": inp + outp,
-                            "est_cost": est_cost,
-                        }
-
-                    llm_windows = {
-                        "today": _q_window(c_today),
-                        "24h": _q_window(c24),
-                        "7d": _q_window(c7),
-                        "30d": _q_window(c30),
-                        "60d": _q_window(c60),
-                        "all": _q_window(None),
-                    }
+                    c7 = _iso_ms(now_utc - dt.timedelta(days=7))
+                    llm_windows = query_llm_windows(con, now_utc)
+                    info["model_usage"] = query_model_usage(con, configured_models, now_utc)
                     # Load apiKeys map and recent usageHistory (last 7d) for per-task model attribution
                     key_to_relay: dict[str, str] = {}
                     for k_val, k_name in con.execute("SELECT key, name FROM apiKeys WHERE isActive = 1").fetchall():
@@ -873,7 +964,7 @@ class Collector:
         # Optional live health probe of Headroom compression service (never expose internal URL)
         if token_saver["headroom"]["enabled"] and headroom_url:
             try:
-                with urllib.request.urlopen(f"{headroom_url}/livez", timeout=6) as hr:
+                with urllib.request.urlopen(f"{headroom_url}/livez", timeout=2) as hr:
                     hd = json.loads(hr.read().decode(errors="replace"))
                     token_saver["headroom"]["healthy"] = (hd.get("status") == "healthy" or bool(hd.get("alive")))
                     token_saver["headroom"]["version"] = hd.get("version")
@@ -1064,6 +1155,7 @@ class Collector:
 
         usage_rows = ninerouter.pop("_usage_rows", [])
         key_to_relay = ninerouter.pop("_key_to_relay", {})
+        usage_index = build_usage_index(usage_rows, key_to_relay)
 
         # Attribute upstream model(s) to each active working relay
         active_model_counts: Counter[str] = Counter()
@@ -1076,12 +1168,13 @@ class Collector:
                     r["task"].get("started_at"),
                     None,
                     fallback_model=r.get("model") or "",
+                    index=usage_index,
                 )
                 r["task"]["primary_model"] = attr["primary_model"]
-                r["task"]["models"] = attr["models"]
+                r["task"]["models"] = _slim_models(attr["models"])
                 r["task"]["model_attribution"] = attr["attribution"]
                 r["task"]["llm_calls"] = attr["llm_calls"]
-                if attr["primary_model"]:
+                if attr["primary_model"] and attr["attribution"] == "exact":
                     active_model_counts[attr["primary_model"]] += 1
 
         # Strip verbose per-relay subscriptions from response payload to keep JSON compact
@@ -1112,9 +1205,12 @@ class Collector:
                     d.get("started_at"),
                     d.get("ended_at"),
                     fallback_model=str(d.get("model") or ""),
+                    index=usage_index,
                 )
                 pm = attr["primary_model"]
-                if pm:
+                # Window attribution is shared-pool traffic, not this task's:
+                # only exact (per-relay key) counts tally per-model task stats.
+                if pm and attr["attribution"] == "exact":
                     if outcome == "success":
                         model_task_ok[pm] += 1
                     elif outcome == "failure":
@@ -1132,10 +1228,9 @@ class Collector:
                         "ref": f"{repo}#{num}" if repo and num else repo,
                         "url": f"https://github.com/{repo}/issues/{num}" if repo and num else None,
                         "ended_at": d.get("ended_at"),
-                        "started_at": d.get("started_at"),
                         "duration_sec": duration_sec,
                         "primary_model": pm,
-                        "models": attr["models"],
+                        "models": _slim_models(attr["models"]),
                         "model_attribution": attr["attribution"],
                         "llm_calls": attr["llm_calls"],
                         "_sort": ended_dt or dt.datetime.min.replace(tzinfo=dt.timezone.utc),
@@ -1150,13 +1245,13 @@ class Collector:
         enriched_prs: list[dict[str, Any]] = []
         for pr in prs:
             pr_copy = dict(pr)
-            pr_attr = attribute_pr_models(pr_copy, runs, usage_rows, key_to_relay)
+            pr_attr = attribute_pr_models(pr_copy, runs, usage_rows, key_to_relay, index=usage_index)
             pr_copy["primary_model"] = pr_attr["primary_model"]
-            pr_copy["models"] = pr_attr["models"]
+            pr_copy["models"] = _slim_models(pr_attr["models"])
             pr_copy["model_attribution"] = pr_attr["attribution"]
             if pr_attr["relay"]:
                 pr_copy["relay"] = pr_attr["relay"]
-            if pr_attr["primary_model"]:
+            if pr_attr["primary_model"] and pr_attr["attribution"] == "exact":
                 model_prs_total[pr_attr["primary_model"]] += 1
             enriched_prs.append(pr_copy)
         prs = enriched_prs
@@ -1178,8 +1273,6 @@ class Collector:
             r.update(resolve_task_github_status(r, prs))
 
         all_recent_tasks = runs[:500]
-        successes = [r for r in runs if r["outcome"] == "success"][:20]
-        failures = [r for r in runs if r["outcome"] == "failure"][:20]
         work_done = compute_work_done(runs, prs, ninerouter.get("llm_windows"))
 
         snapshot = {
@@ -1206,13 +1299,10 @@ class Collector:
             "tasks": {
                 "all": all_recent_tasks,
                 "total_count": len(runs),
-                "successes": successes,
-                "failures": failures,
             },
             "github_comments": self._gh_comments,
             "prs": {
                 "items": prs,
-                "groups": classify_prs(prs),
                 "error": prs_error,
                 "author": self.config.github_author,
             },

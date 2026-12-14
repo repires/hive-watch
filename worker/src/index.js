@@ -160,17 +160,29 @@ export default {
       const requireCfAccess = String(env.REQUIRE_CF_ACCESS ?? "true").toLowerCase() !== "false";
       if (!requireCfAccess) {
         const cached = await cache.match(cacheKey);
-        if (cached) return cached;
+        if (cached) {
+          const cachedEtag = cached.headers.get("ETag");
+          if (cachedEtag && request.headers.get("If-None-Match") === cachedEtag) {
+            return new Response(null, { status: 304, headers: { ETag: cachedEtag, "Cache-Control": "public, max-age=0, s-maxage=15", ...SECURITY_HEADERS } });
+          }
+          return cached;
+        }
       }
       const id = env.SNAPSHOT_DO.idFromName("primary");
       const stub = env.SNAPSHOT_DO.get(id);
       const res = await stub.fetch("https://do/snapshot");
       const body = await res.text();
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
+      const etag = `"${[...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32)}"`;
+      if (res.status === 200 && request.headers.get("If-None-Match") === etag) {
+        return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": requireCfAccess ? "no-store" : "public, max-age=0, s-maxage=15", ...SECURITY_HEADERS } });
+      }
       const response = new Response(body, {
         status: res.status,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
           "Cache-Control": requireCfAccess ? "no-store" : "public, max-age=0, s-maxage=15",
+          ...(res.status === 200 ? { ETag: etag } : {}),
           ...SECURITY_HEADERS,
         },
       });
