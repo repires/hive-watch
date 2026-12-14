@@ -539,19 +539,27 @@
     tbody.replaceChildren();
     const usage = nr.model_usage || [];
     const tally = new Map((tel.models || []).map((m) => [m.id, m]));
-    // Primary source: 9Router usageHistory (24h). Fallback: log-window counts
-    // when no DB is mounted (labelled via the window meta below).
+    // Primary source: 9Router usageHistory for the selected topbar window.
+    // Fallback: log-window counts when no DB is mounted (labelled below).
+    const winKey = state.window;
     let rows = usage.length
-      ? usage.map((u) => ({ id: u.id, provider: u.provider, req24: u.requests_24h, req1h: u.requests_1h, tokens: u.tokens_24h, cost: u.est_cost_24h }))
-      : (tel.models || []).map((m) => ({ id: m.id, provider: m.provider, req24: m.succeeded, req1h: m.succeeded, tokens: null, cost: null }));
-    $("nr-window-meta").textContent = usage.length ? "Logged requests, last 24h" : `Log window: ${nr.log_window || "1h"} (no DB usage)`;
-    const totalReq24All = rows.reduce((a, m) => a + (Number(m.req24) || 0), 0);
+      ? usage.map((u) => ({ id: u.id, provider: u.provider, req: u.requests?.[winKey] ?? u.requests_24h ?? 0, req1h: u.requests_1h, tokens: u.tokens?.[winKey] ?? u.tokens_24h ?? 0, cost: u.cost?.[winKey] ?? u.est_cost_24h ?? 0 }))
+      : (tel.models || []).map((m) => ({ id: m.id, provider: m.provider, req: m.succeeded, req1h: m.succeeded, tokens: null, cost: null }));
+    $("nr-window-meta").textContent = usage.length
+      ? `Logged requests, ${winKey === "today" ? "today (UTC)" : winKey === "all" ? "all time" : `last ${winKey}`}`
+      : `Log window: ${nr.log_window || "1h"} (no DB usage)`;
+    document.querySelectorAll("[data-sort]").forEach((b) => {
+      const base = { req24: `Req ${winKey}`, tokens: `Tokens ${winKey}`, cost: `Cost ${winKey}` }[b.dataset.sort];
+      const on = b.dataset.sort === state.modelSort.key;
+      b.textContent = `${base}${on ? (state.modelSort.dir > 0 ? " ↑" : " ↓") : ""}`;
+    });
+    const totalReqWin = rows.reduce((a, m) => a + (Number(m.req) || 0), 0);
     const mq = state.modelSearch.trim().toLowerCase();
     if (mq) rows = rows.filter((m) => `${m.id} ${m.provider}`.toLowerCase().includes(mq));
     const sk = state.modelSort.key;
     rows.sort((a, b) => {
-      const av = sk === "tokens" ? (a.tokens || 0) : sk === "cost" ? (a.cost || 0) : (a.req24 || 0);
-      const bv = sk === "tokens" ? (b.tokens || 0) : sk === "cost" ? (b.cost || 0) : (b.req24 || 0);
+      const av = sk === "tokens" ? (a.tokens || 0) : sk === "cost" ? (a.cost || 0) : (a.req || 0);
+      const bv = sk === "tokens" ? (b.tokens || 0) : sk === "cost" ? (b.cost || 0) : (b.req || 0);
       return state.modelSort.dir * (av - bv) || String(a.id).localeCompare(String(b.id));
     });
     if (!rows.length) {
@@ -581,15 +589,15 @@
         el("tr", {},
           el("td", { class: "mono", style: "font-size:12px", title: m.id }, shortName),
           el("td", { class: "col-optional" }, el("span", { class: `pill pill-${provTone}` }, m.provider)),
-          el("td", { class: "num mono" }, formatCompact(m.req24)),
+          el("td", { class: "num mono" }, formatCompact(m.req)),
           el("td", { class: "num mono col-optional" }, formatCompact(m.req1h)),
           el("td", { class: "num mono col-optional" }, m.tokens === null ? "—" : formatCompact(m.tokens)),
           el("td", { class: "num mono col-optional" }, m.cost === null ? "—" : `$${Number(m.cost).toFixed(2)}`),
           el("td", { class: "num mono col-optional" },
             el("div", { style: "display:flex;align-items:center;gap:6px;justify-content:flex-end" },
               el("div", { class: "share-bar", "aria-hidden": "true" },
-                el("div", { class: "share-fill", style: `width:${totalReq24All > 0 ? (((m.req24 || 0) / totalReq24All) * 100).toFixed(1) : 0}%` })),
-              el("span", {}, totalReq24All > 0 ? `${(((m.req24 || 0) / totalReq24All) * 100).toFixed(1)}%` : "—"))),
+                el("div", { class: "share-fill", style: `width:${totalReqWin > 0 ? (((m.req || 0) / totalReqWin) * 100).toFixed(1) : 0}%` })),
+              el("span", {}, totalReqWin > 0 ? `${(((m.req || 0) / totalReqWin) * 100).toFixed(1)}%` : "—"))),
           el("td", {}, tasksCell),
           el("td", { class: "num mono" }, t.prs_total ? String(t.prs_total) : "—")
         )
@@ -1332,7 +1340,7 @@
     memo("sources", [snap.sources], () => renderSources(snap));
     memo("usageChart", [snap.ninerouter && snap.ninerouter.timeseries, state.chartMetric, state.chartGran], () => renderUsageChart(snap));
     memo("workdone", [snap.work_done, state.window], () => renderWorkDone(snap));
-    memo("models", [snap.ninerouter, state.modelSearch, state.modelSort], () => render9Router(snap));
+    memo("models", [snap.ninerouter, state.modelSearch, state.modelSort, state.window], () => render9Router(snap));
     memo("relays", [snap.relays, state.relayFilter, state.relaySearch], () => renderRelays(snap));
     memo("prs", [snap.prs, state.prFilter, state.window], () => renderPRs(snap));
     memo("hives", [snap.hives], () => renderHives(snap));
@@ -1353,7 +1361,7 @@
     items.push({ label: "Refresh now", hint: "Action", run: () => fetchSnapshot(true) });
     if (snap) {
       for (const r of snap.relays || []) items.push({ label: r.name, hint: `Relay · ${r.state_label}`, run: () => { setTab("fleet"); state.relaySearch = r.name; $("relay-search").value = r.name; renderAll(); } });
-      for (const m of ((snap.ninerouter || {}).model_usage || [])) items.push({ label: m.id, hint: `Model · ${formatCompact(m.requests_24h)} req 24h`, run: () => { setTab("models"); state.modelSearch = m.id; $("model-search").value = m.id; renderAll(); } });
+      for (const m of ((snap.ninerouter || {}).model_usage || [])) items.push({ label: m.id, hint: `Model · ${formatCompact(m.requests?.["24h"] ?? m.requests_24h ?? 0)} req 24h`, run: () => { setTab("models"); state.modelSearch = m.id; $("model-search").value = m.id; renderAll(); } });
       for (const pr of (((snap.prs || {}).items) || []).slice(0, 40)) items.push({ label: `${pr.ref} — ${pr.title}`, hint: `PR · ${pr.state}`, run: () => { setTab("prs"); if (pr.url) window.open(pr.url, "_blank", "noopener"); } });
     }
     const q = state.paletteQuery.trim().toLowerCase();
@@ -1620,7 +1628,7 @@
       });
     });
   }
-  const SORT_LABELS = { req24: "Req 24h", tokens: "Tokens 24h", cost: "Cost 24h" };
+  const sortLabel = (key) => ({ req24: `Req ${state.window}`, tokens: `Tokens ${state.window}`, cost: `Cost ${state.window}` })[key];
   document.querySelectorAll("[data-sort]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.dataset.sort;
@@ -1628,7 +1636,7 @@
       else state.modelSort = { key, dir: -1 };
       document.querySelectorAll("[data-sort]").forEach((b) => {
         const on = b.dataset.sort === state.modelSort.key;
-        b.textContent = `${SORT_LABELS[b.dataset.sort]}${on ? (state.modelSort.dir > 0 ? " ↑" : " ↓") : ""}`;
+        b.textContent = `${sortLabel(b.dataset.sort)}${on ? (state.modelSort.dir > 0 ? " ↑" : " ↓") : ""}`;
         const th = b.closest("th");
         if (th) {
           if (on) th.setAttribute("aria-sort", state.modelSort.dir > 0 ? "ascending" : "descending");

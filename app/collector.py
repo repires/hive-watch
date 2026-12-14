@@ -708,65 +708,89 @@ def query_llm_windows(con: sqlite3.Connection, now: dt.datetime) -> dict[str, di
 def query_model_usage(
     con: sqlite3.Connection, configured_models: list[str], now: dt.datetime
 ) -> list[dict[str, Any]]:
-    """Per-model 24h usage from usageHistory. Combo-scoped when models are known.
+    """Per-model usage by window (today/24h/7d/30d/60d/all) from usageHistory.
 
     usageHistory only logs successful calls (status='ok'), so this reports
     volume/cost — never a success rate.
     """
-    c24 = _iso_ms(now - dt.timedelta(hours=24))
+    windows: list[tuple[str, str | None]] = [
+        ("today", _iso_ms(now.replace(hour=0, minute=0, second=0, microsecond=0))),
+        ("24h", _iso_ms(now - dt.timedelta(hours=24))),
+        ("7d", _iso_ms(now - dt.timedelta(days=7))),
+        ("30d", _iso_ms(now - dt.timedelta(days=30))),
+        ("60d", _iso_ms(now - dt.timedelta(days=60))),
+        ("all", None),
+    ]
+    tokens_expr = "COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)"
     c1h = _iso_ms(now - dt.timedelta(hours=1))
+    cols_sql: list[str] = []
+    params: list[str] = [c1h]
+    for _key, cutoff in windows:
+        for expr in ("1", tokens_expr, "COALESCE(cost, 0.0)"):
+            if cutoff is None:
+                cols_sql.append(f"SUM({expr})")
+            else:
+                cols_sql.append(f"SUM(CASE WHEN timestamp >= ? THEN {expr} ELSE 0 END)")
+                params.append(cutoff)
     found: dict[str, dict[str, Any]] = {}
-    for prov, model, req24, req1h, tokens, cost, last_seen in con.execute(
-        f"""
-        SELECT provider, model, COUNT(*),
-               SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
-               SUM(COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)),
-               SUM(COALESCE(cost, 0.0)), MAX(timestamp)
-        FROM usageHistory WHERE timestamp >= ? GROUP BY provider, model
-        """,
-        (c1h, c24),
+    for rowver in con.execute(
+        f"SELECT provider, model, SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END), {', '.join(cols_sql)}, MAX(timestamp) FROM usageHistory GROUP BY provider, model",
+        params,
     ):
+        prov, model = rowver[0], rowver[1]
         if not model:
             continue
+        req1h = int(rowver[2] or 0)
+        vals = rowver[3:-1]
+        last_seen = rowver[-1]
+        requests: dict[str, int] = {}
+        tokens: dict[str, int] = {}
+        cost: dict[str, float] = {}
+        idx = 0
+        for key, _cutoff in windows:
+            requests[key] = int(vals[idx] or 0)
+            tokens[key] = int(vals[idx + 1] or 0)
+            cost[key] = round(float(vals[idx + 2] or 0.0), 2)
+            idx += 3
         full_id = f"{prov}/{model}" if prov else str(model)
         row = {
             "id": full_id,
             "provider": str(prov) if prov else (full_id.split("/", 1)[0] if "/" in full_id else "unknown"),
-            "requests_24h": int(req24 or 0),
-            "requests_1h": int(req1h or 0),
-            "tokens_24h": int(tokens or 0),
-            "est_cost_24h": round(float(cost or 0.0), 2),
+            "requests": requests,
+            "tokens": tokens,
+            "cost": cost,
+            "requests_1h": req1h,
             "last_seen": last_seen,
         }
         existing = found.get(full_id)
         if existing is None:
             found[full_id] = row
         else:
-            existing["requests_24h"] += row["requests_24h"]
-            existing["requests_1h"] += row["requests_1h"]
-            existing["tokens_24h"] += row["tokens_24h"]
-            existing["est_cost_24h"] = round(existing["est_cost_24h"] + row["est_cost_24h"], 2)
-            if (row["last_seen"] or "") > (existing["last_seen"] or ""):
-                existing["last_seen"] = row["last_seen"]
+            for key, _cutoff in windows:
+                existing["requests"][key] += requests[key]
+                existing["tokens"][key] += tokens[key]
+                existing["cost"][key] = round(existing["cost"][key] + cost[key], 2)
+            existing["requests_1h"] += req1h
+            if (last_seen or "") > (existing["last_seen"] or ""):
+                existing["last_seen"] = last_seen
+
+    def _zero_row(mid: str) -> dict[str, Any]:
+        return {
+            "id": mid,
+            "provider": mid.split("/", 1)[0] if "/" in mid else "unknown",
+            "requests": {k: 0 for k, _c in windows},
+            "tokens": {k: 0 for k, _c in windows},
+            "cost": {k: 0.0 for k, _c in windows},
+            "requests_1h": 0,
+            "last_seen": None,
+        }
+
     if configured_models:
         order = {mid: i for i, mid in enumerate(configured_models)}
-        rows: list[dict[str, Any]] = []
-        for mid in configured_models:
-            rows.append(
-                found.get(mid)
-                or {
-                    "id": mid,
-                    "provider": mid.split("/", 1)[0] if "/" in mid else "unknown",
-                    "requests_24h": 0,
-                    "requests_1h": 0,
-                    "tokens_24h": 0,
-                    "est_cost_24h": 0.0,
-                    "last_seen": None,
-                }
-            )
-        rows.sort(key=lambda r: (-r["requests_24h"], order.get(r["id"], 0)))
+        rows = [found.get(mid) or _zero_row(mid) for mid in configured_models]
+        rows.sort(key=lambda r: (-r["requests"]["24h"], order.get(r["id"], 0)))
         return rows
-    return sorted(found.values(), key=lambda r: (-r["requests_24h"], r["id"]))
+    return sorted(found.values(), key=lambda r: (-r["requests"]["24h"], r["id"]))
 
 
 def query_usage_timeseries(con: sqlite3.Connection, now: dt.datetime) -> dict[str, list[dict[str, Any]]]:
