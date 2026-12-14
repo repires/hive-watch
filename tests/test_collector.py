@@ -106,6 +106,8 @@ class TestCollector(unittest.TestCase):
                         {"hive": "https://a.example", "readiness": "connected", "queue_state": "working"}
                     ],
                     "current_task": {"repository": "github/org/repo", "issue": 42},
+                    "started_at": "2026-12-14T01:00:00.000Z",
+                    "idle_reason": None,
                 },
             }
         )
@@ -114,6 +116,8 @@ class TestCollector(unittest.TestCase):
         self.assertEqual(working["provider"], "9Router")
         self.assertEqual(working["task"]["url"], "https://github.com/org/repo/issues/42")
         self.assertEqual(working["subagents"], 2)
+        self.assertEqual(working["started_at"], "2026-12-14T01:00:00.000Z")
+        self.assertIsNone(working["idle_reason"])
 
         stopped = normalize_relay({"session": "hive-omp-relay-99", "ok": False, "reason": "exited"})
         self.assertEqual(stopped["state"], "error")

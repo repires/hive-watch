@@ -914,6 +914,15 @@ dialog.modal::backdrop {
   font-size: 13px;
 }
 
+.activity-list {
+  max-block-size: 340px;
+}
+
+.activity-icon {
+  font-size: 14px;
+  line-height: 1;
+}
+
 /* Relay row button + misc */
 .relay-name-btn {
   border: none;

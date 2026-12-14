@@ -240,6 +240,8 @@ def normalize_relay(raw: dict[str, Any]) -> dict[str, Any]:
             "subagents": 0,
             "has_tmux": bool(raw.get("has_tmux")),
             "subscriptions": [],
+            "started_at": None,
+            "idle_reason": None,
         }
 
     status = raw["status"]
@@ -300,6 +302,8 @@ def normalize_relay(raw: dict[str, Any]) -> dict[str, Any]:
         "subagents": int(raw.get("subagents") or 0),
         "has_tmux": bool(raw.get("has_tmux")),
         "subscriptions": subs,
+        "started_at": status.get("started_at"),
+        "idle_reason": status.get("idle_reason"),
     }
 
 

@@ -121,6 +121,19 @@
         </div>
       </section>
 
+      <section class="card" aria-labelledby="h-activity">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 id="h-activity">Live Activity</h2>
+            <span class="count-badge" id="activity-count-badge">—</span>
+          </div>
+          <span class="meta-text">Task grabs &amp; finishes in selected window · refreshes every poll</span>
+        </div>
+        <div id="activity-list" class="simple-list activity-list">
+          <p class="empty-cell">Loading…</p>
+        </div>
+      </section>
+
         <section class="card" aria-labelledby="h-throughput">
           <div class="card-header">
             <div class="card-title-group">
@@ -204,6 +217,7 @@
           <div class="card-header">
             <div class="card-title-group">
               <h2 id="h-hives">Hives &amp; Queues</h2>
+              <span class="meta-text" id="hives-queue-summary"></span>
             </div>
           </div>
           <div id="panel-hives" class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="h-hives">

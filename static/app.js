@@ -619,6 +619,14 @@
       el("dt", {}, "Hives Ready"), el("dd", { class: "mono" }, `${relay.hives_ready}/${relay.hives_total}`),
       el("dt", {}, "Subagents"), el("dd", { class: "mono" }, String(relay.subagents))
     );
+    if (relay.started_at) {
+      dl.appendChild(el("dt", {}, "Relay since"));
+      dl.appendChild(el("dd", { class: "mono" }, el("time", { datetime: relay.started_at, title: relay.started_at }, formatAgo(relay.started_at))));
+    }
+    if (relay.idle_reason) {
+      dl.appendChild(el("dt", {}, "Idle reason"));
+      dl.appendChild(el("dd", {}, relay.idle_reason));
+    }
     if (relay.task && relay.task.started_at) {
       const elapsed = Math.floor((Date.now() - Date.parse(relay.task.started_at)) / 1000);
       if (!Number.isNaN(elapsed) && elapsed >= 0) {
@@ -664,6 +672,27 @@
           setTimeout(() => { e.currentTarget.textContent = "Copy command"; }, 1800);
         },
       }, "Copy command")));
+
+    const runs = (((state.snapshot || {}).tasks || {}).all || []).filter((t) => t.relay === relay.name).slice(0, 8);
+    body.appendChild(el("h3", { class: "meta-text", style: "margin:14px 0 6px" }, "Recent runs"));
+    const runsBox = el("div", { class: "simple-list" });
+    if (!runs.length) {
+      runsBox.appendChild(el("p", { class: "empty-cell" }, "No completed runs in snapshot."));
+    } else {
+      for (const t of runs) {
+        const tone = t.outcome === "success" ? "green" : t.outcome === "failure" ? "red" : "muted";
+        const refNode = t.url
+          ? el("a", { href: t.url, "data-fkey": `dialog-task:${t.url}`, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, t.ref || "—", el("span", { class: "visually-hidden" }, "(opens in new tab)"))
+          : el("span", { class: "mono", style: "font-size:12px" }, t.ref || "—");
+        runsBox.appendChild(el("div", { class: "simple-item" },
+          el("span", { class: `pill pill-${tone}` }, t.outcome || "—"),
+          refNode,
+          el("span", { class: "meta-text" }, t.gh_label || t.kind || ""),
+          el("span", { class: "meta-text mono" }, formatDuration(t.duration_sec || 0)),
+          el("span", { class: "meta-text" }, formatAgo(t.ended_at))));
+      }
+    }
+    body.appendChild(runsBox);
 
     if (typeof dlg.showModal === "function") dlg.showModal();
     $("dialog-close").focus();
@@ -756,7 +785,7 @@
             el("span", { class: `pill pill-${sec.tone}` }, sec.pill),
             pr.primary_model ? formatModelBadge(pr.primary_model, pr.models, pr.model_attribution, pr.model_scope) : null,
             pr.relay ? el("span", { class: "pill pill-muted mono", style: "font-size:11px" }, pr.relay) : null,
-            el("span", {}, `updated ${formatAgo(pr.updated_at)}`)
+            el("span", { title: pr.updated_at || pr.created_at || "" }, `${sec.key.startsWith("open") ? "waiting" : "updated"} ${formatAgo(pr.updated_at || pr.created_at)}`)
           );
           for (const lbl of (pr.labels || []).slice(0, 4)) {
             meta.appendChild(el("span", { class: "label-tag" }, lbl));
@@ -793,6 +822,14 @@
   }
 
   function renderHives(snap) {
+    const queueTotals = {};
+    for (const h of snap.hives || []) {
+      for (const q of h.queues || []) queueTotals[q.state] = (queueTotals[q.state] || 0) + q.count;
+    }
+    const qs = Object.entries(queueTotals).sort((x, y) => (x[0] === "working" ? -1 : y[0] === "working" ? 1 : y[1] - x[1]));
+    $("hives-queue-summary").textContent = qs.length
+      ? `Queue fleet-wide: ${qs.slice(0, 4).map(([s, n]) => `${n} ${s}`).join(" · ")}${qs.length > 4 ? ` · +${qs.length - 4} more states` : ""}`
+      : "";
     const tbody = $("hives-body");
     tbody.replaceChildren();
     const hives = snap.hives || [];
@@ -808,10 +845,13 @@
         linkWrap.appendChild(el("span", { class: "pill pill-red" }, `${k}×${v}`));
       }
       const qWrap = el("div", { style: "display:flex;gap:4px;flex-wrap:wrap" });
-      for (const q of (h.queues || []).slice(0, 3)) {
-        const tone = q.state === "working" ? "green" : q.state.startsWith("filtered:") ? "amber" : "muted";
-        qWrap.appendChild(el("span", { class: `pill pill-${tone}` }, `${q.state}×${q.count}`));
-      }
+        for (const q of (h.queues || []).slice(0, 3)) {
+          const tone = q.state === "working" ? "green" : q.state.startsWith("filtered:") ? "amber" : "muted";
+          qWrap.appendChild(el("span", { class: `pill pill-${tone}` }, `${q.state}×${q.count}`));
+        }
+        if (h.actionable_items > 0) {
+          qWrap.appendChild(el("span", { class: "pill pill-sky", title: "Actionable items waiting in this hive" }, `${h.actionable_items} actionable`));
+        }
       tbody.appendChild(
         el("tr", {},
           el("td", { class: "mono meta-text" }, String(h.rank)),
@@ -917,6 +957,50 @@
         el("span", { class: "meta-text mono", title: "Hives connected" }, `${r.hives_ready}/${r.hives_total} hives`),
         r.subagents ? el("span", { class: "pill pill-sky" }, `${r.subagents} subagent${r.subagents === 1 ? "" : "s"}`) : null,
         elapsed));
+    }
+  }
+
+  function renderActivity(snap) {
+    const box = $("activity-list");
+    box.replaceChildren();
+    const events = [];
+    for (const r of snap.relays || []) {
+      if (r.state === "working" && r.task && r.task.started_at) {
+        const ts = Date.parse(r.task.started_at);
+        if (!Number.isNaN(ts)) {
+          events.push({ ts, icon: "▷", verb: "grabbed", ref: `${r.task.repo || "task"}${r.task.issue ? `#${r.task.issue}` : ""}`, url: r.task.url, relay: r.name, primary: r.task.primary_model, models: r.task.models, attribution: r.task.model_attribution, scope: r.task.model_scope });
+        }
+      }
+    }
+    for (const t of ((snap.tasks || {}).all || [])) {
+      if (!inSelectedWindow(t.ended_at)) continue;
+      const end = Date.parse(t.ended_at);
+      if (Number.isNaN(end)) continue;
+      const durMs = (t.duration_sec || 0) * 1000;
+      if (durMs > 0) {
+        events.push({ ts: end - durMs, icon: "▷", verb: "grabbed", ref: t.ref, url: t.url, relay: t.relay, primary: t.primary_model, models: null, attribution: t.model_attribution, scope: t.model_scope });
+      }
+      const isComment = t.kind === "comment";
+      const icon = isComment ? "✎" : t.outcome === "success" && t.kind !== "fix-pr" ? "✓" : t.outcome === "cancelled" ? "○" : "⚡";
+      const verb = isComment ? "commented on" : t.outcome === "cancelled" ? "cancelled" : t.kind === "fix-pr" ? "finished fix attempt" : t.outcome === "success" ? "completed" : "failed";
+      events.push({ ts: end, icon, verb, ref: t.ref, url: t.url, relay: t.relay, primary: t.primary_model, models: t.models, attribution: t.model_attribution, scope: t.model_scope });
+    }
+    events.sort((a, b) => b.ts - a.ts);
+    $("activity-count-badge").textContent = String(events.length);
+    if (!events.length) {
+      box.appendChild(el("p", { class: "empty-cell" }, "No activity in selected window."));
+      return;
+    }
+    for (const ev of events.slice(0, 20)) {
+      const refNode = ev.url
+        ? el("a", { href: ev.url, "data-fkey": `activity:${ev.url}`, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, ev.ref || "—", el("span", { class: "visually-hidden" }, "(opens in new tab)"))
+        : el("span", { class: "mono", style: "font-size:12px" }, ev.ref || "—");
+      box.appendChild(el("div", { class: "simple-item" },
+        el("span", { class: "activity-icon", "aria-hidden": "true" }, ev.icon),
+        el("span", {}, `${ev.relay || ""} ${ev.verb}`),
+        refNode,
+        ev.primary ? formatModelBadge(ev.primary, ev.models?.length ? ev.models : [{ id: ev.primary, calls: 0 }], ev.attribution, ev.scope) : null,
+        el("span", { class: "meta-text" }, formatAgo(new Date(ev.ts).toISOString()))));
     }
   }
 
@@ -1336,6 +1420,7 @@
     memo("recentFailures", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentFailures(snap));
     memo("recentSuccesses", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentSuccesses(snap));
     memo("currentWorking", [snap.relays, snap.generated_at], () => renderCurrentWorking(snap));
+    memo("activity", [snap.tasks, snap.relays, state.window, snap.generated_at], () => renderActivity(snap));
     memo("usage", [snap.ninerouter && snap.ninerouter.llm_windows, state.window], () => renderUsageStrip(snap));
     memo("sources", [snap.sources], () => renderSources(snap));
     memo("usageChart", [snap.ninerouter && snap.ninerouter.timeseries, state.chartMetric, state.chartGran], () => renderUsageChart(snap));
