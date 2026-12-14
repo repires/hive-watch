@@ -58,13 +58,49 @@
       </article>
 
       <article class="kpi-card">
-        <span class="kpi-label">Recent Tasks &amp; PRs</span>
+        <span class="kpi-label" id="kpi-prs-label">Work Done (24h)</span>
         <div class="kpi-value-row">
           <span class="kpi-value" id="kpi-prs">—</span>
           <span class="pill pill-amber" id="kpi-tasks-ratio">—</span>
         </div>
-        <span class="kpi-sub" id="kpi-prs-sub">Open Hive PRs</span>
+        <span class="kpi-sub" id="kpi-prs-sub">Tasks &amp; PRs in selected window</span>
       </article>
+    </section>
+
+    <!-- Work Done Rollup (24h / 7d / 30d / All) -->
+    <section class="card" aria-labelledby="h-work-done">
+      <div class="card-header">
+        <div class="card-title-group">
+          <h2 id="h-work-done">Work Done</h2>
+          <span class="meta-text">Tasks, PRs, and 9Router throughput across time windows</span>
+        </div>
+        <div class="filter-bar" role="group" aria-label="Select work done time window">
+          <button type="button" class="chip active" data-window="24h" aria-pressed="true">24h</button>
+          <button type="button" class="chip" data-window="7d" aria-pressed="false">7d</button>
+          <button type="button" class="chip" data-window="30d" aria-pressed="false">30d</button>
+          <button type="button" class="chip" data-window="all" aria-pressed="false">All</button>
+        </div>
+      </div>
+
+      <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="work-done-caption">
+        <table class="data-table">
+          <caption id="work-done-caption" class="visually-hidden">Work done over 24 hours, 7 days, 30 days, and all time</caption>
+          <thead>
+            <tr>
+              <th scope="col">Window</th>
+              <th scope="col">Tasks (OK / Fail)</th>
+              <th scope="col">Task Rate</th>
+              <th scope="col">PRs Opened</th>
+              <th scope="col">PR Breakdown</th>
+              <th scope="col" class="num">LLM Requests</th>
+              <th scope="col" class="num">LLM Tokens</th>
+            </tr>
+          </thead>
+          <tbody id="work-done-body">
+            <tr><td colspan="7" class="empty-cell">Loading work history…</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <!-- Top Bento Row: 9Router Telemetry + Live Relay Fleet -->

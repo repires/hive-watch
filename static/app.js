@@ -5,12 +5,36 @@
   const state = {
     snapshot: null,
     paused: false,
+    window: "24h",
     relayFilter: "all",
     relaySearch: "",
     prFilter: "all",
     rightTab: "hives",
     timerId: null,
   };
+
+  const WINDOW_MS = {
+    "24h": 24 * 3600 * 1000,
+    "7d": 7 * 24 * 3600 * 1000,
+    "30d": 30 * 24 * 3600 * 1000,
+    "all": null,
+  };
+
+  function formatCompact(n) {
+    if (n === null || n === undefined) return "—";
+    if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+    return String(n);
+  }
+
+  function inSelectedWindow(iso) {
+    const ms = WINDOW_MS[state.window];
+    if (!ms) return true;
+    if (!iso) return false;
+    const t = Date.parse(iso);
+    return !Number.isNaN(t) && (Date.now() - t) <= ms;
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -98,13 +122,71 @@
       ? "All hives fully connected"
       : `${s.hives_total - s.hives_healthy} hive(s) with partial link`;
 
-    $("kpi-prs").textContent = `${s.prs_open} open`;
-    const okCount = (snap.tasks.successes || []).length;
-    const failCount = (snap.tasks.failures || []).length;
-    setPill($("kpi-tasks-ratio"), `${okCount} ok · ${failCount} fail`, failCount > okCount ? "amber" : "green");
-    $("kpi-prs-sub").textContent = snap.prs.author
-      ? `${s.prs_total} Hive PRs tracked (@${snap.prs.author})`
-      : "Set GITHUB_AUTHOR to track PRs";
+    const wd = (snap.work_done && snap.work_done[state.window]) || null;
+    const winLabel = state.window === "all" ? "All Time" : state.window;
+    $("kpi-prs-label").textContent = `Work Done (${winLabel})`;
+    if (wd) {
+      $("kpi-prs").textContent = `${wd.tasks_ok} tasks · ${wd.prs_total} PRs`;
+      setPill(
+        $("kpi-tasks-ratio"),
+        wd.task_rate !== null ? `${wd.task_rate}% ok` : `${wd.tasks_ok} ok`,
+        wd.task_rate === null ? "muted" : wd.task_rate >= 70 ? "green" : "amber"
+      );
+      $("kpi-prs-sub").textContent = `${wd.prs_open} open · ${wd.prs_merged} merged · ${formatCompact(wd.llm_requests)} LLM reqs`;
+    } else {
+      $("kpi-prs").textContent = `${s.prs_open} open`;
+      const okCount = (snap.tasks.successes || []).length;
+      const failCount = (snap.tasks.failures || []).length;
+      setPill($("kpi-tasks-ratio"), `${okCount} ok · ${failCount} fail`, failCount > okCount ? "amber" : "green");
+      $("kpi-prs-sub").textContent = snap.prs.author
+        ? `${s.prs_total} Hive PRs tracked (@${snap.prs.author})`
+        : "Set GITHUB_AUTHOR to track PRs";
+    }
+  }
+
+  function renderWorkDone(snap) {
+    const tbody = $("work-done-body");
+    tbody.replaceChildren();
+    const wd = snap.work_done;
+    if (!wd) {
+      tbody.appendChild(el("tr", {}, el("td", { colspan: 7, class: "empty-cell" }, "No rollup data")));
+      return;
+    }
+    const order = [
+      { key: "24h", label: "Last 24h" },
+      { key: "7d", label: "Last 7d" },
+      { key: "30d", label: "Last 30d" },
+      { key: "all", label: "All Time" },
+    ];
+    for (const item of order) {
+      const m = wd[item.key];
+      if (!m) continue;
+      const selected = state.window === item.key;
+      const rateTone = m.task_rate === null ? "muted" : m.task_rate >= 75 ? "green" : m.task_rate >= 50 ? "amber" : "red";
+      const tr = el("tr", {
+        class: `clickable${selected ? " row-selected" : ""}`,
+        onclick: () => setWindow(item.key),
+      },
+        el("td", {}, el("span", { class: `pill pill-${selected ? "sky" : "muted"}` }, item.label)),
+        el("td", { class: "mono" },
+          el("span", { style: "color:var(--green);font-weight:600" }, String(m.tasks_ok)),
+          " / ",
+          el("span", { style: m.tasks_fail ? "color:var(--red)" : "color:var(--text-muted)" }, String(m.tasks_fail))
+        ),
+        el("td", {}, el("span", { class: `pill pill-${rateTone} mono` }, m.task_rate !== null ? `${m.task_rate}%` : "—")),
+        el("td", { class: "mono", style: "font-weight:600" }, String(m.prs_total)),
+        el("td", {},
+          el("div", { style: "display:flex;gap:5px;flex-wrap:wrap" },
+            el("span", { class: "pill pill-green" }, `${m.prs_open} open`),
+            el("span", { class: "pill pill-violet" }, `${m.prs_merged} merged`),
+            el("span", { class: "pill pill-muted" }, `${m.prs_closed} closed`)
+          )
+        ),
+        el("td", { class: "num mono" }, formatCompact(m.llm_requests)),
+        el("td", { class: "num mono" }, formatCompact(m.llm_tokens))
+      );
+      tbody.appendChild(tr);
+    }
   }
 
   function render9Router(snap) {
@@ -257,7 +339,7 @@
     let shown = 0;
     for (const sec of sections) {
       if (!sec.states.includes(state.prFilter)) continue;
-      const items = groups[sec.key] || [];
+      const items = (groups[sec.key] || []).filter((pr) => inSelectedWindow(pr.created_at));
       if (!items.length && state.prFilter === "all" && sec.key === "open_needs_attention") continue;
       shown += items.length;
 
@@ -341,9 +423,10 @@
     } else {
       const tbody = $("tasks-body");
       tbody.replaceChildren();
-      const list = state.rightTab === "successes"
+      const rawList = state.rightTab === "successes"
         ? (snap.tasks.successes || [])
         : (snap.tasks.failures || []);
+      const list = rawList.filter((t) => inSelectedWindow(t.ended_at));
       if (!list.length) {
         tbody.appendChild(el("tr", {}, el("td", { colspan: 4, class: "empty-cell" }, `No recent ${state.rightTab}`)));
         return;
@@ -365,9 +448,20 @@
     }
   }
 
+  function setWindow(win) {
+    state.window = win;
+    document.querySelectorAll("[data-window]").forEach((b) => {
+      const active = b.dataset.window === win;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
+    renderAll();
+  }
+
   function renderAll() {
     if (!state.snapshot) return;
     renderKPIs(state.snapshot);
+    renderWorkDone(state.snapshot);
     render9Router(state.snapshot);
     renderRelays(state.snapshot);
     renderPRs(state.snapshot);
@@ -412,6 +506,10 @@
   $("dialog-close").addEventListener("click", () => $("relay-dialog").close());
   $("relay-dialog").addEventListener("click", (e) => {
     if (e.target === e.currentTarget) e.currentTarget.close();
+  });
+
+  document.querySelectorAll("[data-window]").forEach((btn) => {
+    btn.addEventListener("click", () => setWindow(btn.dataset.window));
   });
 
   document.querySelectorAll("[data-relay-filter]").forEach((btn) => {

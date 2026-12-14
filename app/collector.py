@@ -79,8 +79,7 @@ act_path = Path("/home/dev/.config/hive/relay-activity.jsonl")
 activity = []
 if act_path.exists():
     try:
-        lines = act_path.read_text(errors="replace").splitlines()[-80:]
-        for line in lines:
+        for line in act_path.read_text(errors="replace").splitlines():
             try:
                 d = json.loads(line)
                 if d.get("outcome"):
@@ -336,6 +335,66 @@ def classify_prs(prs: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     return groups
 
 
+def compute_work_done(
+    runs: list[dict[str, Any]],
+    prs: list[dict[str, Any]],
+    llm_windows: dict[str, dict[str, int]] | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Compute work-done rollups for 24h, 7d, 30d, and all-time windows."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    cutoffs: dict[str, dt.datetime | None] = {
+        "24h": now - dt.timedelta(hours=24),
+        "7d": now - dt.timedelta(days=7),
+        "30d": now - dt.timedelta(days=30),
+        "all": None,
+    }
+    llm_windows = llm_windows or {}
+    out: dict[str, dict[str, Any]] = {}
+
+    for key, cutoff in cutoffs.items():
+        t_ok = t_fail = 0
+        for r in runs:
+            ts = parse_iso_utc(r.get("ended_at"))
+            if cutoff is not None and (ts is None or ts < cutoff):
+                continue
+            outcome = (r.get("outcome") or "").lower()
+            if outcome == "success":
+                t_ok += 1
+            elif outcome == "failure":
+                t_fail += 1
+        t_total = t_ok + t_fail
+
+        p_open = p_merged = p_closed = 0
+        for p in prs:
+            ts = parse_iso_utc(p.get("created_at"))
+            if cutoff is not None and (ts is None or ts < cutoff):
+                continue
+            st = (p.get("state") or "").lower()
+            if st == "open":
+                p_open += 1
+            elif st == "merged":
+                p_merged += 1
+            else:
+                p_closed += 1
+        p_total = p_open + p_merged + p_closed
+
+        llm = llm_windows.get(key) or {}
+        out[key] = {
+            "tasks_ok": t_ok,
+            "tasks_fail": t_fail,
+            "tasks_total": t_total,
+            "task_rate": round((t_ok / t_total) * 100, 1) if t_total else None,
+            "prs_total": p_total,
+            "prs_open": p_open,
+            "prs_merged": p_merged,
+            "prs_closed": p_closed,
+            "llm_requests": int(llm.get("requests", 0)),
+            "llm_tokens": int(llm.get("tokens", 0)),
+        }
+    return out
+
+
 class Collector:
     """Thread-safe background collector with in-memory snapshot caching."""
 
@@ -462,6 +521,7 @@ class Collector:
 
         # 2. Read-only SQLite metadata (zero secrets read)
         configured_models: list[str] = []
+        llm_windows: dict[str, dict[str, int]] = {}
         db_path = Path(self.config.ninerouter_db_path)
         if db_path.exists():
             try:
@@ -482,10 +542,37 @@ class Collector:
                     ).fetchone()
                     if p_row:
                         info["active_providers"] = int(p_row[0])
+                    now_utc = dt.datetime.now(dt.timezone.utc)
+                    c24 = (now_utc - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                    c7 = (now_utc - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                    c30 = (now_utc - dt.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                    u_row = con.execute(
+                        """
+                        SELECT
+                            SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN timestamp >= ? THEN COALESCE(promptTokens,0)+COALESCE(completionTokens,0) ELSE 0 END),
+                            SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN timestamp >= ? THEN COALESCE(promptTokens,0)+COALESCE(completionTokens,0) ELSE 0 END),
+                            SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN timestamp >= ? THEN COALESCE(promptTokens,0)+COALESCE(completionTokens,0) ELSE 0 END),
+                            COUNT(*),
+                            SUM(COALESCE(promptTokens,0)+COALESCE(completionTokens,0))
+                        FROM usageHistory
+                        """,
+                        (c24, c24, c7, c7, c30, c30),
+                    ).fetchone()
+                    if u_row:
+                        llm_windows = {
+                            "24h": {"requests": int(u_row[0] or 0), "tokens": int(u_row[1] or 0)},
+                            "7d": {"requests": int(u_row[2] or 0), "tokens": int(u_row[3] or 0)},
+                            "30d": {"requests": int(u_row[4] or 0), "tokens": int(u_row[5] or 0)},
+                            "all": {"requests": int(u_row[6] or 0), "tokens": int(u_row[7] or 0)},
+                        }
                 finally:
                     con.close()
             except Exception:
                 pass
+        info["llm_windows"] = llm_windows
 
         # 3. Log telemetry via `docker logs --since <window>`
         log_text = ""
@@ -638,8 +725,9 @@ class Collector:
         for r in runs:
             r.pop("_sort", None)
 
-        successes = [r for r in runs if r["outcome"] == "success"][:15]
-        failures = [r for r in runs if r["outcome"] == "failure"][:15]
+        successes = [r for r in runs if r["outcome"] == "success"][:50]
+        failures = [r for r in runs if r["outcome"] == "failure"][:50]
+        work_done = compute_work_done(runs, prs, ninerouter.get("llm_windows"))
 
         snapshot = {
             "title": self.config.dashboard_title,
@@ -658,6 +746,7 @@ class Collector:
                 "prs_open": sum(1 for p in prs if p["state"] == "open"),
                 "prs_total": len(prs),
             },
+            "work_done": work_done,
             "ninerouter": ninerouter,
             "relays": relay_summaries,
             "hives": hives,

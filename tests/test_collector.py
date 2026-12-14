@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import unittest
 
-from app.collector import aggregate_hives, classify_prs, natural_key, normalize_relay, parse_9router_logs
+from app.collector import (
+    aggregate_hives,
+    classify_prs,
+    compute_work_done,
+    natural_key,
+    normalize_relay,
+    parse_9router_logs,
+)
 
 
 class TestCollector(unittest.TestCase):
@@ -103,6 +111,29 @@ class TestCollector(unittest.TestCase):
         self.assertEqual(len(groups["open_active"]), 1)
         self.assertEqual(len(groups["merged"]), 1)
         self.assertEqual(len(groups["closed"]), 1)
+
+    def test_compute_work_done_windows(self) -> None:
+        now = dt.datetime(2026, 12, 14, 4, 0, 0, tzinfo=dt.timezone.utc)
+        runs = [
+            {"outcome": "success", "ended_at": "2026-12-14T02:00:00Z"},   # within 24h
+            {"outcome": "failure", "ended_at": "2026-12-11T02:00:00Z"},   # within 7d
+            {"outcome": "success", "ended_at": "2026-11-25T02:00:00Z"},   # within 30d
+            {"outcome": "success", "ended_at": "2026-10-01T02:00:00Z"},   # all only
+        ]
+        prs = [
+            {"state": "open", "created_at": "2026-12-14T01:00:00Z"},
+            {"state": "merged", "created_at": "2026-12-10T01:00:00Z"},
+            {"state": "closed", "created_at": "2026-11-01T01:00:00Z"},
+        ]
+        wd = compute_work_done(runs, prs, {"24h": {"requests": 10, "tokens": 5000}}, now=now)
+        self.assertEqual(wd["24h"]["tasks_total"], 1)
+        self.assertEqual(wd["24h"]["prs_total"], 1)
+        self.assertEqual(wd["24h"]["llm_requests"], 10)
+        self.assertEqual(wd["7d"]["tasks_total"], 2)
+        self.assertEqual(wd["7d"]["prs_total"], 2)
+        self.assertEqual(wd["30d"]["tasks_total"], 3)
+        self.assertEqual(wd["all"]["tasks_total"], 4)
+        self.assertEqual(wd["all"]["prs_total"], 3)
 
 
 if __name__ == "__main__":

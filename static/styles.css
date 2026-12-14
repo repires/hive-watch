@@ -411,6 +411,10 @@ a:hover {
   cursor: pointer;
 }
 
+.data-table tbody tr.row-selected {
+  background: rgba(88, 166, 255, 0.1);
+}
+
 .data-table .num {
   text-align: right;
   font-variant-numeric: tabular-nums;

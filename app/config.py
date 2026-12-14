@@ -48,7 +48,7 @@ class Config:
     hive_registry_url: str = "https://hive.hivecommons.dev/api/registry"
     github_author: str = ""
     github_token: str = ""
-    github_pr_limit: int = 30
+    github_pr_limit: int = 100
 
     require_cf_access: bool = False
     require_cf_access_on_tunnel: bool = True
@@ -81,7 +81,7 @@ class Config:
             ),
             github_author=os.environ.get("GITHUB_AUTHOR", "").strip(),
             github_token=os.environ.get("GITHUB_TOKEN", "").strip(),
-            github_pr_limit=_env_int("GITHUB_PR_LIMIT", 30, minimum=1),
+            github_pr_limit=_env_int("GITHUB_PR_LIMIT", 100, minimum=1),
             require_cf_access=_env_bool("REQUIRE_CF_ACCESS", False),
             require_cf_access_on_tunnel=_env_bool("REQUIRE_CF_ACCESS_ON_TUNNEL", True),
             cf_access_allowed_emails=_env_list("CF_ACCESS_ALLOWED_EMAILS"),
