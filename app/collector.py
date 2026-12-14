@@ -405,6 +405,65 @@ def attribute_task_models(
     }
 
 
+def attribute_pr_models(
+    pr: dict[str, Any],
+    runs: list[dict[str, Any]],
+    usage_rows: list[tuple[float, str, str, int]],
+    key_to_relay: dict[str, str],
+) -> dict[str, Any]:
+    """Attribute upstream 9Router model(s) to a Hive PR.
+
+    1. Prefer matching a completed relay task run for the same repo/fork whose
+       ended_at is within [-15m, +5m] of the PR's created_at.
+    2. Otherwise fall back to correlating 9Router usageHistory in
+       [pr.created_at - 15m, pr.created_at].
+    """
+    pr_created = parse_iso_utc(pr.get("created_at"))
+    pr_repo = (pr.get("repo") or "").lower()
+    pr_repo_name = pr_repo.split("/", 1)[-1] if "/" in pr_repo else pr_repo
+
+    if pr_created is not None:
+        best_run = None
+        best_delta = 1e9
+        for r in runs:
+            r_end = parse_iso_utc(r.get("ended_at"))
+            if r_end is None or not r.get("primary_model"):
+                continue
+            r_repo = (r.get("repo") or "").lower()
+            r_repo_name = r_repo.split("/", 1)[-1] if "/" in r_repo else r_repo
+            if r_repo != pr_repo and r_repo_name != pr_repo_name:
+                continue
+            delta = (pr_created - r_end).total_seconds()
+            if -300 <= delta <= 900 and abs(delta) < best_delta:
+                best_delta = abs(delta)
+                best_run = r
+        if best_run is not None:
+            return {
+                "primary_model": best_run.get("primary_model"),
+                "models": best_run.get("models") or [],
+                "attribution": best_run.get("model_attribution") or "task",
+                "relay": best_run.get("relay"),
+            }
+
+        win_start = (pr_created - dt.timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
+        attr = attribute_task_models(
+            usage_rows,
+            key_to_relay,
+            "",
+            win_start,
+            pr.get("created_at"),
+            fallback_model="",
+        )
+        return {
+            "primary_model": attr["primary_model"],
+            "models": attr["models"],
+            "attribution": attr["attribution"],
+            "relay": None,
+        }
+
+    return {"primary_model": None, "models": [], "attribution": "none", "relay": None}
+
+
 def compute_work_done(
     runs: list[dict[str, Any]],
     prs: list[dict[str, Any]],
@@ -861,7 +920,23 @@ class Collector:
         for r in runs:
             r.pop("_sort", None)
 
-        # Enrich 9Router model telemetry rows with task outcomes & active relay counts
+        # Attribute upstream model(s) to each PR and tally per-model PR stats
+        model_prs_total: Counter[str] = Counter()
+        enriched_prs: list[dict[str, Any]] = []
+        for pr in prs:
+            pr_copy = dict(pr)
+            pr_attr = attribute_pr_models(pr_copy, runs, usage_rows, key_to_relay)
+            pr_copy["primary_model"] = pr_attr["primary_model"]
+            pr_copy["models"] = pr_attr["models"]
+            pr_copy["model_attribution"] = pr_attr["attribution"]
+            if pr_attr["relay"]:
+                pr_copy["relay"] = pr_attr["relay"]
+            if pr_attr["primary_model"]:
+                model_prs_total[pr_attr["primary_model"]] += 1
+            enriched_prs.append(pr_copy)
+        prs = enriched_prs
+
+        # Enrich 9Router model telemetry rows with task outcomes, PR counts & active relay counts
         for mrow in (ninerouter.get("telemetry") or {}).get("models") or []:
             mid = mrow["id"]
             t_ok = model_task_ok.get(mid, 0)
@@ -870,6 +945,7 @@ class Collector:
             mrow["tasks_ok"] = t_ok
             mrow["tasks_fail"] = t_fail
             mrow["task_rate"] = round((t_ok / t_tot) * 100, 1) if t_tot else None
+            mrow["prs_total"] = model_prs_total.get(mid, 0)
             mrow["active_relays"] = active_model_counts.get(mid, 0)
 
         successes = [r for r in runs if r["outcome"] == "success"][:50]

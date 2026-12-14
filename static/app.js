@@ -243,7 +243,7 @@
     tbody.replaceChildren();
     const models = tel.models || [];
     if (!models.length) {
-      tbody.appendChild(el("tr", {}, el("td", { colspan: 6, class: "empty-cell" }, "No model telemetry yet")));
+      tbody.appendChild(el("tr", {}, el("td", { colspan: 7, class: "empty-cell" }, "No model telemetry yet")));
       return;
     }
 
@@ -282,6 +282,7 @@
           el("td", { class: "num mono" }, String(m.succeeded)),
           el("td", { class: "num mono", style: m.failed > 0 ? "color:var(--amber)" : "" }, String(m.failed)),
           el("td", {}, tasksCell),
+          el("td", { class: "num mono" }, m.prs_total ? String(m.prs_total) : "—"),
           el("td", {}, rateCell)
         )
       );
@@ -397,6 +398,8 @@
         for (const pr of items) {
           const meta = el("div", { class: "pr-meta" },
             el("span", { class: `pill pill-${sec.tone}` }, pr.state),
+            pr.primary_model ? formatModelBadge(pr.primary_model, pr.models, pr.model_attribution) : null,
+            pr.relay ? el("span", { class: "pill pill-muted mono", style: "font-size:11px" }, pr.relay) : null,
             el("span", {}, `updated ${formatAgo(pr.updated_at)}`)
           );
           for (const lbl of (pr.labels || []).slice(0, 4)) {

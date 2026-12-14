@@ -7,6 +7,7 @@ import unittest
 
 from app.collector import (
     aggregate_hives,
+    attribute_pr_models,
     attribute_task_models,
     classify_prs,
     compute_work_done,
@@ -167,6 +168,38 @@ class TestCollector(unittest.TestCase):
         self.assertEqual(win["attribution"], "window")
         self.assertEqual(win["primary_model"], "openrouter/meta/muse-ember-1.1:free")
         self.assertEqual(win["llm_calls"], 3)
+
+    def test_attribute_pr_models_matches_task_and_falls_back_to_window(self) -> None:
+        runs = [
+            {
+                "relay": "hive-omp-relay-5",
+                "repo": "tuna-os/ohio",
+                "ended_at": "2026-12-14T02:00:00Z",
+                "primary_model": "nvidia/poolside/laguna-xs-2.1",
+                "models": [{"id": "nvidia/poolside/laguna-xs-2.1", "calls": 4, "tokens": 5000}],
+                "model_attribution": "exact",
+            }
+        ]
+        # Fork repo repires/ohio matches upstream tuna-os/ohio within 2m
+        matched = attribute_pr_models(
+            {"repo": "repires/ohio", "created_at": "2026-12-14T02:02:00Z"},
+            runs,
+            [],
+            {},
+        )
+        self.assertEqual(matched["primary_model"], "nvidia/poolside/laguna-xs-2.1")
+        self.assertEqual(matched["relay"], "hive-omp-relay-5")
+
+        # Older PR falls back to 15m usageHistory window
+        t_pr = dt.datetime(2026, 12, 13, 12, 0, 0, tzinfo=dt.timezone.utc).timestamp()
+        fallback = attribute_pr_models(
+            {"repo": "repires/other", "created_at": "2026-12-13T12:00:00Z"},
+            runs,
+            [(t_pr - 60, "openrouter/meta/muse-ember-1.1:free", "k", 900)],
+            {},
+        )
+        self.assertEqual(fallback["primary_model"], "openrouter/meta/muse-ember-1.1:free")
+        self.assertEqual(fallback["attribution"], "window")
 
 
 if __name__ == "__main__":
