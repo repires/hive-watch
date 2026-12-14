@@ -26,6 +26,8 @@ Create one API key per relay in 9Router, named exactly like its container (e.g. 
 
 New: `ninerouter.model_usage` — per-model `{id, provider, requests_24h, requests_1h, tokens_24h, est_cost_24h, last_seen}` rows aggregated from `usageHistory` (combo-scoped when the combo's models are known).
 
+New: `tasks.all[].subagents` and `relays[].task.subagents` — total subagents spawned during the task's OMP parent session (0 when none). `relays[].subagents` remains the live running count. Historical totals are derived from the session files retained in each relay container, so they cover finished tasks back to the retained activity window.
+
 Attribution semantics on tasks/PRs (`attribution`, `primary_model`, `models[]`): precedence is `resolved` (hub/relay-reported `resolved_model`) > `exact` (per-relay key) > `window` (shared pool). In `window` mode `primary_model` is now the declared alias/combo, never the pool top model; ranked pool models remain in `models[]` as `pool` context. `resolved` is ready but unused today — the hub fleet API returns `model_source=unknown` for this fleet.
 
 ## Security Model (Cloudflare Tunnel + Access)

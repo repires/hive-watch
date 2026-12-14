@@ -23,7 +23,7 @@ HIVE_FOOTER_RE = re.compile(r"(?:--|—)\s*hive:\s*backend=(?:opencode|omp)(?:\s
 
 # Executed ONCE per running Docker relay container.
 CONTAINER_PROBE = r"""
-import json, os, re, shutil, sqlite3, subprocess, sys
+import datetime, json, os, re, shutil, sqlite3, subprocess, sys
 from pathlib import Path
 
 out = {"ok": False}
@@ -43,6 +43,7 @@ try:
                 env[k.decode()] = v.decode(errors="replace")
         backend = env.get("AGENT_BACKEND") or ""
         subagents = 0
+        sessions = []
         try:
             if backend.lower().startswith("omp"):
                 base = Path.home() / ".omp" / "agent" / "sessions"
@@ -53,23 +54,59 @@ try:
                     for d in hives or slugs:
                         parents.extend(d.glob("*.jsonl"))
                     if parents:
-                        parent = max(parents, key=lambda x: x.stat().st_mtime)
-                        for child in parent.with_suffix("").glob("*.jsonl"):
-                            if child.name == "changes.jsonl":
+                        latest = max(parents, key=lambda x: x.stat().st_mtime)
+                        for parent in parents:
+                            try:
+                                kids = [
+                                    c for c in parent.with_suffix("").glob("*.jsonl")
+                                    if c.name != "changes.jsonl"
+                                ]
+                            except Exception:
                                 continue
-                            with child.open("rb") as fh:
-                                fh.seek(0, os.SEEK_END)
-                                fh.seek(max(0, fh.tell() - 65536))
-                                tail = fh.read().decode(errors="replace")
-                            if '"session_exit"' not in tail:
-                                subagents += 1
+                            if not kids:
+                                continue
+                            running = 0
+                            for child in kids:
+                                try:
+                                    with child.open("rb") as fh:
+                                        fh.seek(0, os.SEEK_END)
+                                        fh.seek(max(0, fh.tell() - 65536))
+                                        tail = fh.read().decode(errors="replace")
+                                except Exception:
+                                    continue
+                                if '"session_exit"' not in tail:
+                                    running += 1
+                            if parent == latest:
+                                subagents = running
+                            started = None
+                            try:
+                                with parent.open("rb") as fh:
+                                    head = fh.read(16384).decode(errors="replace")
+                                for line in head.splitlines()[:4]:
+                                    if '"session"' in line[:40]:
+                                        started = json.loads(line).get("timestamp")
+                                        break
+                            except Exception:
+                                pass
+                            if not started:
+                                m = re.match(r"(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z", parent.name)
+                                if m:
+                                    started = f"{m.group(1)}T{m.group(2)}:{m.group(3)}:{m.group(4)}.{m.group(5)}Z"
+                            sessions.append({
+                                "started_at": started,
+                                "ended_at": datetime.datetime.fromtimestamp(parent.stat().st_mtime, datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+                                "subagents": len(kids),
+                                "subagents_running": running,
+                            })
         except Exception:
             subagents = 0
+            sessions = []
         out.update({
             "ok": True,
             "status": status,
             "env": env,
             "subagents": subagents,
+            "sessions": sessions,
         })
 except (FileNotFoundError, ProcessLookupError):
     out["reason"] = "stopped"
@@ -273,6 +310,7 @@ def normalize_relay(raw: dict[str, Any]) -> dict[str, Any]:
             "started_at": task.get("started_at"),
             "resolved_model": task.get("resolved_model") or None,
             "url": f"https://github.com/{repo}/issues/{issue}" if repo and issue else None,
+            "subagents": 0,
         }
     elif status.get("cli_reason"):
         state = "error"
@@ -435,6 +473,43 @@ def build_usage_index(
 def _slim_models(models: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """Snapshot model entries: id+calls only (tokens stay internal)."""
     return [{"id": m["id"], "calls": m["calls"]} for m in (models or [])]
+
+
+def subagents_for_window(
+    sessions: list[dict[str, Any]] | None,
+    started_at: str | None,
+    ended_at: str | None = None,
+) -> int:
+    """Total subagents spawned in the OMP parent session covering a task.
+
+    Sessions come from the container probe ({started_at, ended_at,
+    subagents}) for parent sessions that spawned at least one subagent.
+    A parent session is not keyed by task and can start minutes before
+    the task's started_at (idle in-session wait for assignment), so the
+    session whose interval shares the longest stretch with the task
+    window wins. ended_at=None means the window is still open (the
+    relay's current task). Returns 0 if nothing matches.
+    """
+    start = parse_iso_utc(started_at)
+    if start is None or not sessions:
+        return 0
+    end = parse_iso_utc(ended_at) if ended_at else None
+    best_key = (0.0, 0.0)
+    best_total = 0
+    for s in sessions:
+        s_start = parse_iso_utc(s.get("started_at"))
+        if s_start is None:
+            continue
+        s_end = parse_iso_utc(s.get("ended_at")) or s_start
+        win_end = end or s_end
+        secs = (min(s_end, win_end) - max(s_start, start)).total_seconds()
+        if secs > 0:
+            gap = abs((s_start - start).total_seconds())
+            key = (secs, -gap)
+            if key > best_key:
+                best_key = key
+                best_total = int(s.get("subagents") or 0)
+    return best_total
 
 
 def attribute_task_models(
@@ -1287,6 +1362,8 @@ class Collector:
         key_to_relay = ninerouter.pop("_key_to_relay", {})
         usage_index = build_usage_index(usage_rows, key_to_relay)
 
+        sessions_by_relay = {raw.get("session"): raw.get("sessions") or [] for raw in raw_relays}
+
         # Attribute upstream model(s) to each active working relay
         active_model_counts: Counter[str] = Counter()
         for r in relays:
@@ -1306,6 +1383,11 @@ class Collector:
                 r["task"]["model_attribution"] = attr["attribution"]
                 r["task"]["model_scope"] = attr.get("call_scope", "")
                 r["task"]["llm_calls"] = attr["llm_calls"]
+                r["task"]["subagents"] = subagents_for_window(
+                    sessions_by_relay.get(r["name"]),
+                    r["task"].get("started_at"),
+                    None,
+                )
                 if attr["primary_model"] and attr["attribution"] in ("exact", "resolved"):
                     active_model_counts[attr["primary_model"]] += 1
 
@@ -1368,6 +1450,11 @@ class Collector:
                         "model_attribution": attr["attribution"],
                         "model_scope": attr.get("call_scope", ""),
                         "llm_calls": attr["llm_calls"],
+                        "subagents": subagents_for_window(
+                            raw.get("sessions") or [],
+                            d.get("started_at"),
+                            d.get("ended_at"),
+                        ),
                         "_sort": ended_dt or dt.datetime.min.replace(tzinfo=dt.timezone.utc),
                     }
                 )

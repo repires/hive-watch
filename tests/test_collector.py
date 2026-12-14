@@ -22,6 +22,7 @@ from app.collector import (
     query_model_usage,
     query_usage_timeseries,
     resolve_task_github_status,
+    subagents_for_window,
 )
 from app.config import Config
 
@@ -496,6 +497,56 @@ class TestUsageIndexAndSnapshotShape(unittest.TestCase):
         self.assertEqual(models["prov/model-b"]["tasks_fail"], 0)
 
 
+    def test_refresh_attaches_subagent_totals_to_tasks(self) -> None:
+        raw_relay = {
+            "session": "hive-omp-relay-1",
+            "runtime": "Docker",
+            "ok": True,
+            "status": {
+                "subscriptions": [],
+                "current_task": {
+                    "repository": "github/o/r",
+                    "issue": 9,
+                    "started_at": "2026-12-14T12:00:00Z",
+                },
+            },
+            "env": {"AGENT_BACKEND": "omp", "AGENT_MODEL": "9router/hive-free"},
+            "subagents": 1,
+            "has_tmux": True,
+            "sessions": [
+                {"started_at": "2026-12-14T09:54:34Z", "ended_at": "2026-12-14T10:10:00Z", "subagents": 2, "subagents_running": 0},
+                {"started_at": "2026-12-14T11:58:00Z", "ended_at": "2026-12-14T12:05:00Z", "subagents": 3, "subagents_running": 1},
+            ],
+            "activity": [
+                {"outcome": "success", "kind": "issue", "repo": "o/r", "number": 1,
+                 "started_at": "2026-12-14T10:00:00Z", "ended_at": "2026-12-14T10:10:00Z", "model": ""},
+                {"outcome": "failure", "kind": "issue", "repo": "o/r", "number": 2,
+                 "started_at": "2026-12-14T11:00:00Z", "ended_at": "2026-12-14T11:10:00Z", "model": ""},
+            ],
+        }
+        collector = Collector(Config())
+        with (
+            patch.object(Collector, "_discover_docker_relays", return_value=[("hive-omp-relay-1", "running")]),
+            patch.object(Collector, "_probe_docker_relay", return_value=raw_relay),
+            patch.object(Collector, "_fetch_registry", return_value={}),
+            patch.object(Collector, "_fetch_prs", return_value=([], None)),
+            patch.object(
+                Collector,
+                "_collect_9router",
+                return_value={"healthy": True, "telemetry": {"models": []}, "llm_windows": {}, "_usage_rows": [], "_key_to_relay": {}},
+            ),
+        ):
+            snap = collector.refresh_now(force_prs=True)
+
+        by_number = {t["number"]: t for t in snap["tasks"]["all"]}
+        self.assertEqual(by_number[1]["subagents"], 2)
+        self.assertEqual(by_number[2]["subagents"], 0)
+        relay = snap["relays"][0]
+        self.assertEqual(relay["task"]["subagents"], 3)
+        self.assertEqual(relay["subagents"], 1)
+        self.assertEqual(snap["summary"]["subagents"], 1)
+
+
 class TestUsageTimeseries(unittest.TestCase):
     NOW = dt.datetime(2026, 12, 14, 12, 30, 0, tzinfo=dt.timezone.utc)
 
@@ -564,6 +615,47 @@ class Test9RouterHealthProbe(unittest.TestCase):
         self.assertEqual(status, "URLError")
         self.assertIsNone(latency)
         self.assertEqual(urlopen.call_count, 3)
+
+
+class TestSubagentsForWindow(unittest.TestCase):
+    def test_matches_session_that_started_before_task_window(self) -> None:
+        # Relay-14 pattern: the OMP parent session was created ~9.5m before
+        # the task's started_at (idle in-session wait) but covers the window.
+        sessions = [
+            {"started_at": "2026-12-14T00:54:34.271Z", "ended_at": "2026-12-14T01:34:13.122Z", "subagents": 1, "subagents_running": 0}
+        ]
+        self.assertEqual(
+            subagents_for_window(sessions, "2026-12-14T01:04:03.554Z", "2026-12-14T01:34:13.723Z"),
+            1,
+        )
+
+    def test_no_overlap_returns_zero(self) -> None:
+        sessions = [
+            {"started_at": "2026-12-14T10:00:00Z", "ended_at": "2026-12-14T10:10:00Z", "subagents": 4}
+        ]
+        self.assertEqual(subagents_for_window(sessions, "2026-12-14T11:00:00Z", "2026-12-14T11:10:00Z"), 0)
+        self.assertEqual(subagents_for_window([], "2026-12-14T11:00:00Z", "2026-12-14T11:10:00Z"), 0)
+
+    def test_picks_greatest_overlap(self) -> None:
+        sessions = [
+            {"started_at": "2026-12-14T10:00:00Z", "ended_at": "2026-12-14T10:06:00Z", "subagents": 5},
+            {"started_at": "2026-12-14T10:05:00Z", "ended_at": "2026-12-14T10:20:00Z", "subagents": 2},
+        ]
+        self.assertEqual(
+            subagents_for_window(sessions, "2026-12-14T10:05:00Z", "2026-12-14T10:20:00Z"),
+            2,
+        )
+
+    def test_open_ended_window_uses_session_interval(self) -> None:
+        sessions = [
+            {"started_at": "2026-12-14T10:00:00Z", "ended_at": "2026-12-14T10:30:00Z", "subagents": 3}
+        ]
+        self.assertEqual(subagents_for_window(sessions, "2026-12-14T10:10:00Z", None), 3)
+
+    def test_bad_timestamps_ignored(self) -> None:
+        sessions = [{"started_at": "not-a-date", "ended_at": "also-bad", "subagents": 7}]
+        self.assertEqual(subagents_for_window(sessions, "2026-12-14T10:10:00Z", None), 0)
+        self.assertEqual(subagents_for_window(sessions, "garbage", None), 0)
 
 
 if __name__ == "__main__":

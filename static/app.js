@@ -474,6 +474,15 @@
     return wrap;
   }
 
+  function subagentPill(count, running) {
+    if (!count) return null;
+    const label = `${count} subagent${count === 1 ? "" : "s"}`;
+    const title = running === undefined
+      ? "Subagents spawned during this task"
+      : `${count} spawned during this task · ${running} running now`;
+    return el("span", { class: "pill pill-sky mono", style: "font-size:11px", title }, label);
+  }
+
   function render9Router(snap) {
     const nr = snap.ninerouter;
     const tel = nr.telemetry || {};
@@ -617,7 +626,7 @@
       el("dt", {}, "Model"), el("dd", { class: "mono" }, relay.model || "—"),
       el("dt", {}, "State"), el("dd", {}, relay.state_label),
       el("dt", {}, "Hives Ready"), el("dd", { class: "mono" }, `${relay.hives_ready}/${relay.hives_total}`),
-      el("dt", {}, "Subagents"), el("dd", { class: "mono" }, String(relay.subagents))
+      el("dt", {}, "Subagents running"), el("dd", { class: "mono" }, String(relay.subagents))
     );
     if (relay.started_at) {
       dl.appendChild(el("dt", {}, "Relay since"));
@@ -633,6 +642,10 @@
         dl.appendChild(el("dt", {}, "Working for"));
         dl.appendChild(el("dd", { class: "mono" }, formatDuration(elapsed)));
       }
+    }
+    if (relay.task) {
+      dl.appendChild(el("dt", {}, "Subagents spawned (task)"));
+      dl.appendChild(el("dd", { class: "mono" }, String(relay.task.subagents ?? relay.subagents)));
     }
     if (relay.task && relay.task.url) {
       dl.appendChild(el("dt", {}, "Active Issue"));
@@ -955,7 +968,7 @@
         t.primary_model ? formatModelBadge(t.primary_model, t.models, t.model_attribution, t.model_scope) : null,
         el("button", { type: "button", class: "relay-name-btn mono", "data-fkey": `current-relay:${r.name}`, "aria-label": `Relay details for ${r.name}`, onclick: (e) => { e.stopPropagation(); openRelayDialog(r, `current-relay:${r.name}`); } }, r.name),
         el("span", { class: "meta-text mono", title: "Hives connected" }, `${r.hives_ready}/${r.hives_total} hives`),
-        r.subagents ? el("span", { class: "pill pill-sky" }, `${r.subagents} subagent${r.subagents === 1 ? "" : "s"}`) : null,
+        subagentPill(t.subagents || r.subagents, r.subagents),
         elapsed));
     }
   }
@@ -983,7 +996,7 @@
       const isComment = t.kind === "comment";
       const icon = isComment ? "✎" : t.outcome === "success" && t.kind !== "fix-pr" ? "✓" : t.outcome === "cancelled" ? "○" : "⚡";
       const verb = isComment ? "commented on" : t.outcome === "cancelled" ? "cancelled" : t.kind === "fix-pr" ? "finished fix attempt" : t.outcome === "success" ? "completed" : "failed";
-      events.push({ ts: end, icon, verb, ref: t.ref, url: t.url, relay: t.relay, primary: t.primary_model, models: t.models, attribution: t.model_attribution, scope: t.model_scope });
+      events.push({ ts: end, icon, verb, ref: t.ref, url: t.url, relay: t.relay, primary: t.primary_model, models: t.models, attribution: t.model_attribution, scope: t.model_scope, subagents: t.subagents });
     }
     events.sort((a, b) => b.ts - a.ts);
     $("activity-count-badge").textContent = String(events.length);
@@ -1000,6 +1013,7 @@
         el("span", {}, `${ev.relay || ""} ${ev.verb}`),
         refNode,
         ev.primary ? formatModelBadge(ev.primary, ev.models?.length ? ev.models : [{ id: ev.primary, calls: 0 }], ev.attribution, ev.scope) : null,
+        ev.subagents ? subagentPill(ev.subagents) : null,
         el("span", { class: "meta-text" }, formatAgo(new Date(ev.ts).toISOString()))));
     }
   }
@@ -1113,6 +1127,7 @@
         el("span", { class: isFail ? "pill pill-red" : "pill pill-green" }, outcome),
         refNode,
         formatModelBadge(t.primary_model, t.models, t.model_attribution, t.model_scope),
+        t.subagents ? subagentPill(t.subagents) : null,
         el("span", { class: "meta-text mono" }, t.relay || ""),
         el("span", { class: "meta-text" }, formatAgo(t.ended_at)),
         state.newTaskKeys.has(taskKey(t)) ? el("span", { class: "pill pill-sky pill-new" }, "new") : null));
@@ -1402,7 +1417,7 @@
           el("td", { class: "col-optional" }, el("span", { class: `pill pill-${kindTone} mono`, style: "font-size:11px" }, t.kind || "issue")),
           el("td", { class: "mono", style: "font-size:12px;color:var(--sky);white-space:nowrap" }, t.relay || "—"),
           el("td", { class: "col-optional" }, el("span", { class: `pill pill-${provTone} mono`, style: "font-size:11px" }, provider)),
-          el("td", {}, formatModelBadge(t.primary_model, t.models, t.model_attribution, t.model_scope)),
+          el("td", {}, formatModelBadge(t.primary_model, t.models, t.model_attribution, t.model_scope), t.subagents ? subagentPill(t.subagents) : null),
           el("td", { class: "num mono col-optional", style: "font-size:12px", title: (t.model_attribution === "window" || t.model_scope === "window") ? "Shared-pool calls during this task window (not relay-exclusive)" : "" }, t.llm_calls ? ((t.model_attribution === "window" || t.model_scope === "window") ? `~${formatCompact(t.llm_calls)}` : String(t.llm_calls)) : "—"),
           el("td", {}, links)
         )
