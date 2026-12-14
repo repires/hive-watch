@@ -1,0 +1,108 @@
+"""Unit tests for relay normalization, hive aggregation, PR grouping, and 9Router log parsing."""
+
+from __future__ import annotations
+
+import unittest
+
+from app.collector import aggregate_hives, classify_prs, natural_key, normalize_relay, parse_9router_logs
+
+
+class TestCollector(unittest.TestCase):
+    def test_natural_key_orders_relays_numerically(self) -> None:
+        names = ["hive-omp-relay-10", "hive-omp-relay-2", "hive-omp-relay-1", "hive-omp-relay-20"]
+        self.assertEqual(
+            sorted(names, key=natural_key),
+            ["hive-omp-relay-1", "hive-omp-relay-2", "hive-omp-relay-10", "hive-omp-relay-20"],
+        )
+
+    def test_parse_9router_logs(self) -> None:
+        sample = "\n".join(
+            [
+                "[21:05:15] ℹ️  [COMBO] Model nvidia/poolside/laguna-xs-2.1 succeeded",
+                "[21:05:15] 🟢 📊 DONE 1200ms · TTFT 300ms · IN 100 · OUT 50",
+                "[21:05:16] ℹ️  [COMBO] Model openrouter/meta/muse-ember-1.1:free succeeded",
+                "[21:05:16] 🟢 📊 DONE 1800ms · TTFT 400ms · IN 100 · OUT 50",
+                '[21:05:17] ⚠️  [COMBO] Model nvidia/poolside/laguna-xs-2.1 failed, trying next {"status":503}',
+                "[21:05:17] ⚪ ✗ ERROR 429 · nvidia/poolside/laguna-xs-2.1 · 200ms",
+                "[21:05:18] ⚠️  [HEADROOM] skipped: request failed: ECONNREFUSED",
+            ]
+        )
+        res = parse_9router_logs(
+            sample,
+            configured_models=["nvidia/poolside/laguna-xs-2.1", "openrouter/meta/muse-ember-1.1:free"],
+        )
+        self.assertEqual(res["succeeded"], 2)
+        self.assertEqual(res["failed_over"], 1)
+        self.assertEqual(res["success_rate"], 66.7)
+        self.assertEqual(res["avg_latency_ms"], 1500)
+        self.assertEqual(res["headroom_errors"], 1)
+        self.assertEqual(len(res["models"]), 2)
+        self.assertEqual(res["top_errors"][0]["status"], "429")
+
+    def test_normalize_relay_working_and_stopped(self) -> None:
+        working = normalize_relay(
+            {
+                "session": "hive-omp-relay-4",
+                "runtime": "Docker",
+                "ok": True,
+                "env": {"AGENT_BACKEND": "omp", "AGENT_MODEL": "9router/hive-free"},
+                "subagents": 2,
+                "has_tmux": True,
+                "status": {
+                    "subscriptions": [
+                        {"hive": "https://a.example", "readiness": "connected", "queue_state": "working"}
+                    ],
+                    "current_task": {"repository": "github/org/repo", "issue": 42},
+                },
+            }
+        )
+        self.assertEqual(working["state"], "working")
+        self.assertEqual(working["backend"], "OMP")
+        self.assertEqual(working["provider"], "9Router")
+        self.assertEqual(working["task"]["url"], "https://github.com/org/repo/issues/42")
+        self.assertEqual(working["subagents"], 2)
+
+        stopped = normalize_relay({"session": "hive-omp-relay-99", "ok": False, "reason": "exited"})
+        self.assertEqual(stopped["state"], "error")
+        self.assertEqual(stopped["state_label"], "exited")
+
+    def test_aggregate_hives(self) -> None:
+        relays = [
+            {
+                "subscriptions": [
+                    {"hive": "https://h1.example/ws", "readiness": "connected", "queue_state": "working", "actionable_items": 3},
+                    {"hive": "https://h2.example/ws", "readiness": "discovery-unavailable", "queue_state": None},
+                ]
+            },
+            {
+                "subscriptions": [
+                    {"hive": "https://h1.example/ws", "readiness": "connected", "queue_state": "no-match", "actionable_items": 1},
+                    {"hive": "https://h2.example/ws", "readiness": "connected", "queue_state": "queue-empty"},
+                ]
+            },
+        ]
+        hives = aggregate_hives(relays, {"h1.example": "Hive One (org)"})
+        self.assertEqual(len(hives), 2)
+        self.assertEqual(hives[0]["name"], "Hive One (org)")
+        self.assertTrue(hives[0]["healthy"])
+        self.assertEqual(hives[0]["actionable_items"], 3)
+        self.assertFalse(hives[1]["healthy"])
+        self.assertEqual(hives[1]["issues"], {"discovery-unavailable": 1})
+
+    def test_classify_prs(self) -> None:
+        groups = classify_prs(
+            [
+                {"ref": "a/b#1", "state": "open", "labels": ["stage/085-needs-decision"]},
+                {"ref": "a/b#2", "state": "open", "labels": ["enhancement"]},
+                {"ref": "a/b#3", "state": "merged", "labels": []},
+                {"ref": "a/b#4", "state": "closed", "labels": []},
+            ]
+        )
+        self.assertEqual(len(groups["open_needs_attention"]), 1)
+        self.assertEqual(len(groups["open_active"]), 1)
+        self.assertEqual(len(groups["merged"]), 1)
+        self.assertEqual(len(groups["closed"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

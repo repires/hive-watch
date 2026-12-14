@@ -1,0 +1,449 @@
+/* Hive Watch client — safe DOM rendering (no innerHTML with untrusted data) */
+(() => {
+  "use strict";
+
+  const state = {
+    snapshot: null,
+    paused: false,
+    relayFilter: "all",
+    relaySearch: "",
+    prFilter: "all",
+    rightTab: "hives",
+    timerId: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === "class") node.className = v;
+      else if (k === "text") node.textContent = String(v);
+      else if (k.startsWith("on") && typeof v === "function") {
+        node.addEventListener(k.slice(2), v);
+      } else {
+        node.setAttribute(k, String(v));
+      }
+    }
+    for (const ch of children) {
+      if (ch === null || ch === undefined || ch === false) continue;
+      node.appendChild(typeof ch === "string" ? document.createTextNode(ch) : ch);
+    }
+    return node;
+  }
+
+  function formatAgo(iso) {
+    if (!iso) return "—";
+    const t = Date.parse(iso);
+    if (Number.isNaN(t)) return "—";
+    const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
+    if (sec < 60) return `${sec}s ago`;
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min}m ago`;
+    const hr = Math.floor(min / 60);
+    if (hr < 48) return `${hr}h ${min % 60}m ago`;
+    return `${Math.floor(hr / 24)}d ago`;
+  }
+
+  function setPill(node, text, tone) {
+    node.textContent = text;
+    node.className = `pill pill-${tone}`;
+  }
+
+  function renderKPIs(snap) {
+    const s = snap.summary;
+    const nr = snap.ninerouter;
+
+    $("dashboard-title").textContent = snap.title || "Hive Watch";
+    document.title = `${snap.title || "Hive Watch"} — ${s.working}/${s.relays_total} working`;
+    $("collect-meta").textContent = `poll ${snap.poll_interval_seconds}s · ${snap.collect_ms}ms`;
+
+    const gen = new Date(snap.generated_at);
+    $("updated-at").textContent = `Updated ${gen.toLocaleTimeString([], { hour12: false })}`;
+
+    const dot = $("global-dot");
+    dot.className = "brand-dot" + (!nr.healthy || s.error > 0 ? " degraded" : "");
+
+    $("kpi-relays").textContent = String(s.relays_total);
+    setPill($("kpi-working"), `${s.working} working`, s.working > 0 ? "green" : "muted");
+    const subParts = [`${s.waiting} waiting`];
+    if (s.idle) subParts.push(`${s.idle} idle`);
+    if (s.error) subParts.push(`${s.error} error`);
+    if (s.subagents) subParts.push(`${s.subagents} subagents`);
+    $("kpi-relays-sub").textContent = subParts.join(" · ");
+
+    $("kpi-9r-status").textContent = nr.healthy ? `Healthy` : "Unreachable";
+    const tel = nr.telemetry || {};
+    if (tel.success_rate !== null && tel.success_rate !== undefined) {
+      const tone = tel.success_rate >= 85 ? "green" : tel.success_rate >= 60 ? "amber" : "red";
+      setPill($("kpi-9r-rate"), `${tel.success_rate}% ok`, tone);
+    } else {
+      setPill($("kpi-9r-rate"), nr.latency_ms !== null ? `${nr.latency_ms}ms` : nr.status, nr.healthy ? "sky" : "red");
+    }
+    $("kpi-9r-sub").textContent = `${nr.combo_name} (${nr.combo_model_count || 0} models) · ${tel.succeeded || 0} ok / ${tel.failed_over || 0} failover`;
+
+    $("kpi-hives").textContent = String(s.hives_total);
+    setPill(
+      $("kpi-hives-health"),
+      `${s.hives_healthy}/${s.hives_total} full`,
+      s.hives_total && s.hives_healthy === s.hives_total ? "green" : "amber"
+    );
+    $("kpi-hives-sub").textContent = s.hives_healthy === s.hives_total
+      ? "All hives fully connected"
+      : `${s.hives_total - s.hives_healthy} hive(s) with partial link`;
+
+    $("kpi-prs").textContent = `${s.prs_open} open`;
+    const okCount = (snap.tasks.successes || []).length;
+    const failCount = (snap.tasks.failures || []).length;
+    setPill($("kpi-tasks-ratio"), `${okCount} ok · ${failCount} fail`, failCount > okCount ? "amber" : "green");
+    $("kpi-prs-sub").textContent = snap.prs.author
+      ? `${s.prs_total} Hive PRs tracked (@${snap.prs.author})`
+      : "Set GITHUB_AUTHOR to track PRs";
+  }
+
+  function render9Router(snap) {
+    const nr = snap.ninerouter;
+    const tel = nr.telemetry || {};
+
+    $("nr-combo-pill").textContent = `${nr.combo_name || "combo"} (${nr.combo_model_count || 0})`;
+    $("nr-window-meta").textContent = `Window: ${nr.log_window || "1h"}`;
+
+    const metaRow = $("nr-meta-row");
+    metaRow.replaceChildren();
+    metaRow.appendChild(
+      el("span", { class: `pill pill-${nr.healthy ? "green" : "red"}` },
+        nr.healthy ? `Gateway OK (${nr.latency_ms}ms)` : `Gateway ${nr.status}`)
+    );
+    if (nr.combo_strategy) {
+      metaRow.appendChild(el("span", { class: "pill pill-muted mono" }, `strategy: ${nr.combo_strategy}`));
+    }
+    if (tel.avg_latency_ms !== null && tel.avg_latency_ms !== undefined) {
+      metaRow.appendChild(el("span", { class: "pill pill-sky mono" }, `avg ${(tel.avg_latency_ms / 1000).toFixed(1)}s`));
+    }
+    if (nr.headroom_enabled !== null && nr.headroom_enabled !== undefined) {
+      const hrBad = nr.headroom_enabled && (tel.headroom_errors || 0) > 0;
+      metaRow.appendChild(
+        el("span", { class: `pill pill-${hrBad ? "red" : "muted"}` },
+          hrBad ? `Headroom errors: ${tel.headroom_errors}` : `Headroom: ${nr.headroom_enabled ? "on" : "off"}`)
+      );
+    }
+
+    const tbody = $("nr-models-body");
+    tbody.replaceChildren();
+    const models = tel.models || [];
+    if (!models.length) {
+      tbody.appendChild(el("tr", {}, el("td", { colspan: 5, class: "empty-cell" }, "No model telemetry yet")));
+      return;
+    }
+
+    for (const m of models) {
+      const shortName = m.id.includes("/") ? m.id.slice(m.id.indexOf("/") + 1) : m.id;
+      const rate = m.success_rate;
+      const barTone = rate === null ? "" : rate >= 80 ? "" : rate >= 50 ? "warn" : "bad";
+      const rateCell = rate === null
+        ? el("span", { class: "meta-text" }, "idle")
+        : el("div", { class: "rate-wrap" },
+            el("div", { class: "rate-track" },
+              el("div", { class: `rate-fill ${barTone}`, style: `width:${rate}%` })
+            ),
+            el("span", { class: "mono", style: "font-size:12px" }, `${rate}%`)
+          );
+
+      const provTone = m.provider === "nvidia" ? "green" : m.provider === "openrouter" ? "sky" : "muted";
+      tbody.appendChild(
+        el("tr", {},
+          el("td", { class: "mono", style: "font-size:12px", title: m.id }, shortName),
+          el("td", {}, el("span", { class: `pill pill-${provTone}` }, m.provider)),
+          el("td", { class: "num mono" }, String(m.succeeded)),
+          el("td", { class: "num mono", style: m.failed > 0 ? "color:var(--amber)" : "" }, String(m.failed)),
+          el("td", {}, rateCell)
+        )
+      );
+    }
+  }
+
+  function openRelayDialog(relay) {
+    const dlg = $("relay-dialog");
+    $("dialog-title").textContent = relay.name;
+    const body = $("dialog-body");
+    body.replaceChildren();
+
+    const dl = el("dl", { class: "kv-list" },
+      el("dt", {}, "Backend"), el("dd", {}, `${relay.backend} · ${relay.provider || "—"}`),
+      el("dt", {}, "Model"), el("dd", { class: "mono" }, relay.model || "—"),
+      el("dt", {}, "State"), el("dd", {}, relay.state_label),
+      el("dt", {}, "Hives Ready"), el("dd", { class: "mono" }, `${relay.hives_ready}/${relay.hives_total}`),
+      el("dt", {}, "Subagents"), el("dd", { class: "mono" }, String(relay.subagents))
+    );
+    if (relay.task && relay.task.url) {
+      dl.appendChild(el("dt", {}, "Active Issue"));
+      dl.appendChild(el("dd", {}, el("a", { href: relay.task.url, target: "_blank", rel: "noopener noreferrer" }, `${relay.task.repo}#${relay.task.issue}`)));
+    }
+    body.appendChild(dl);
+
+    const cmd = relay.has_tmux
+      ? `docker exec -it ${relay.name} tmux attach -t contributor`
+      : `docker logs --tail 80 -f ${relay.name}`;
+    body.appendChild(el("span", { class: "meta-text" }, "Watch live command:"));
+    body.appendChild(el("pre", { class: "code-box" }, cmd));
+
+    if (typeof dlg.showModal === "function") dlg.showModal();
+  }
+
+  function renderRelays(snap) {
+    const q = state.relaySearch.trim().toLowerCase();
+    const list = (snap.relays || []).filter((r) => {
+      if (state.relayFilter !== "all" && r.state !== state.relayFilter) return false;
+      if (q) {
+        const hay = `${r.name} ${r.state_label} ${r.backend} ${r.model}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    $("relay-count-badge").textContent = `${list.length}/${snap.relays.length}`;
+    const tbody = $("relays-body");
+    tbody.replaceChildren();
+    if (!list.length) {
+      tbody.appendChild(el("tr", {}, el("td", { colspan: 4, class: "empty-cell" }, "No matching relays")));
+      return;
+    }
+
+    for (const r of list) {
+      const stateTone = r.state === "working" ? "green" : r.state === "error" ? "red" : r.state === "idle" ? "amber" : "muted";
+      const hiveTone = r.hives_total && r.hives_ready === r.hives_total ? "green" : r.hives_ready === 0 ? "red" : "amber";
+      const statusCell = r.task && r.task.url
+        ? el("div", { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap" },
+            el("span", { class: "pill pill-green" }, "working"),
+            el("a", { href: r.task.url, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px", onclick: (e) => e.stopPropagation() },
+              `${r.task.repo}#${r.task.issue}`)
+          )
+        : el("span", { class: `pill pill-${stateTone}` }, r.state_label);
+
+      const tr = el("tr", { class: "clickable", onclick: () => openRelayDialog(r) },
+        el("td", { class: "mono", style: "font-size:12px;color:var(--sky)" }, r.name),
+        el("td", {}, el("span", { class: `pill pill-${hiveTone} mono` }, `${r.hives_ready}/${r.hives_total}`)),
+        el("td", {}, statusCell),
+        el("td", { class: "num mono" }, r.subagents ? String(r.subagents) : "—")
+      );
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderPRs(snap) {
+    const prs = snap.prs || {};
+    const container = $("prs-container");
+    container.replaceChildren();
+    $("pr-count-badge").textContent = String((prs.items || []).length);
+
+    if (prs.error) {
+      container.appendChild(el("div", { class: "alert alert-danger" }, prs.error));
+    }
+
+    const groups = prs.groups || {};
+    const sections = [
+      { key: "open_needs_attention", label: "Needs Attention", tone: "amber", states: ["all", "open"] },
+      { key: "open_active", label: "Open PRs", tone: "green", states: ["all", "open"] },
+      { key: "merged", label: "Merged", tone: "violet", states: ["all", "merged"] },
+      { key: "closed", label: "Closed", tone: "red", states: ["all", "closed"] },
+    ];
+
+    let shown = 0;
+    for (const sec of sections) {
+      if (!sec.states.includes(state.prFilter)) continue;
+      const items = groups[sec.key] || [];
+      if (!items.length && state.prFilter === "all" && sec.key === "open_needs_attention") continue;
+      shown += items.length;
+
+      const ul = el("ul", { class: "pr-list" });
+      if (!items.length) {
+        ul.appendChild(el("li", { class: "meta-text", style: "padding:4px 2px" }, "None"));
+      } else {
+        for (const pr of items) {
+          const meta = el("div", { class: "pr-meta" },
+            el("span", { class: `pill pill-${sec.tone}` }, pr.state),
+            el("span", {}, `updated ${formatAgo(pr.updated_at)}`)
+          );
+          for (const lbl of (pr.labels || []).slice(0, 4)) {
+            meta.appendChild(el("span", { class: "label-tag" }, lbl));
+          }
+          ul.appendChild(
+            el("li", { class: "pr-item" },
+              el("div", { class: "pr-item-top" },
+                el("a", { class: "pr-link", href: pr.url, target: "_blank", rel: "noopener noreferrer" },
+                  `${pr.ref} — ${pr.title}`)
+              ),
+              meta
+            )
+          );
+        }
+      }
+
+      container.appendChild(
+        el("div", {},
+          el("div", { class: "pr-group-header" },
+            el("h3", { class: "pr-group-title" }, sec.label),
+            el("span", { class: `pill pill-${sec.tone}` }, String(items.length))
+          ),
+          ul
+        )
+      );
+    }
+
+    if (!shown && !prs.error) {
+      const msg = prs.author
+        ? "No matching Hive PRs found."
+        : "Set GITHUB_AUTHOR in the container environment to display Hive PRs.";
+      container.appendChild(el("p", { class: "empty-cell" }, msg));
+    }
+  }
+
+  function renderHivesAndTasks(snap) {
+    const showHives = state.rightTab === "hives";
+    $("panel-hives").hidden = !showHives;
+    $("panel-tasks").hidden = showHives;
+
+    if (showHives) {
+      const tbody = $("hives-body");
+      tbody.replaceChildren();
+      const hives = snap.hives || [];
+      if (!hives.length) {
+        tbody.appendChild(el("tr", {}, el("td", { colspan: 4, class: "empty-cell" }, "No live hive subscriptions")));
+        return;
+      }
+      for (const h of hives) {
+        const linkWrap = el("div", { style: "display:flex;gap:4px;flex-wrap:wrap" },
+          el("span", { class: `pill pill-${h.healthy ? "green" : "amber"} mono` }, `${h.connected}/${h.total}`)
+        );
+        for (const [k, v] of Object.entries(h.issues || {})) {
+          linkWrap.appendChild(el("span", { class: "pill pill-red" }, `${k}×${v}`));
+        }
+        const qWrap = el("div", { style: "display:flex;gap:4px;flex-wrap:wrap" });
+        for (const q of (h.queues || []).slice(0, 3)) {
+          const tone = q.state === "working" ? "green" : q.state.startsWith("filtered:") ? "amber" : "muted";
+          qWrap.appendChild(el("span", { class: `pill pill-${tone}` }, `${q.state}×${q.count}`));
+        }
+        tbody.appendChild(
+          el("tr", {},
+            el("td", { class: "mono meta-text" }, String(h.rank)),
+            el("td", { style: "font-weight:500" }, h.name),
+            el("td", {}, linkWrap),
+            el("td", {}, qWrap)
+          )
+        );
+      }
+    } else {
+      const tbody = $("tasks-body");
+      tbody.replaceChildren();
+      const list = state.rightTab === "successes"
+        ? (snap.tasks.successes || [])
+        : (snap.tasks.failures || []);
+      if (!list.length) {
+        tbody.appendChild(el("tr", {}, el("td", { colspan: 4, class: "empty-cell" }, `No recent ${state.rightTab}`)));
+        return;
+      }
+      for (const t of list) {
+        const tone = t.outcome === "success" ? "green" : "red";
+        const refNode = t.url
+          ? el("a", { href: t.url, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, t.ref)
+          : el("span", { class: "mono", style: "font-size:12px" }, t.ref);
+        tbody.appendChild(
+          el("tr", {},
+            el("td", { class: "meta-text mono", style: "white-space:nowrap" }, formatAgo(t.ended_at)),
+            el("td", {}, el("span", { class: `pill pill-${tone}` }, t.outcome)),
+            el("td", { class: "mono", style: "font-size:12px;color:var(--sky)" }, t.relay),
+            el("td", {}, refNode)
+          )
+        );
+      }
+    }
+  }
+
+  function renderAll() {
+    if (!state.snapshot) return;
+    renderKPIs(state.snapshot);
+    render9Router(state.snapshot);
+    renderRelays(state.snapshot);
+    renderPRs(state.snapshot);
+    renderHivesAndTasks(state.snapshot);
+  }
+
+  async function fetchSnapshot(force = false) {
+    const errBanner = $("error-banner");
+    try {
+      const res = await fetch(force ? "/api/snapshot?refresh=1" : "/api/snapshot", { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      state.snapshot = await res.json();
+      errBanner.hidden = true;
+      renderAll();
+    } catch (err) {
+      errBanner.textContent = `Unable to refresh dashboard (${err.message}). Retrying automatically…`;
+      errBanner.hidden = false;
+    }
+  }
+
+  function schedulePoll() {
+    if (state.timerId) clearInterval(state.timerId);
+    const ms = Math.max(5, (state.snapshot && state.snapshot.poll_interval_seconds) || 15) * 1000;
+    state.timerId = setInterval(() => {
+      if (!state.paused && !document.hidden) fetchSnapshot(false);
+    }, ms);
+  }
+
+  // Wire controls
+  $("refresh-btn").addEventListener("click", () => fetchSnapshot(true));
+  $("pause-btn").addEventListener("click", (e) => {
+    state.paused = !state.paused;
+    e.currentTarget.setAttribute("aria-pressed", String(state.paused));
+    e.currentTarget.textContent = state.paused ? "Resume" : "Pause";
+  });
+  $("relay-search").addEventListener("input", (e) => {
+    state.relaySearch = e.target.value;
+    renderAll();
+  });
+  $("dialog-close").addEventListener("click", () => $("relay-dialog").close());
+  $("relay-dialog").addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) e.currentTarget.close();
+  });
+
+  document.querySelectorAll("[data-relay-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.relayFilter = btn.dataset.relayFilter;
+      document.querySelectorAll("[data-relay-filter]").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      renderAll();
+    });
+  });
+
+  document.querySelectorAll("[data-pr-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.prFilter = btn.dataset.prFilter;
+      document.querySelectorAll("[data-pr-filter]").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      renderAll();
+    });
+  });
+
+  document.querySelectorAll("[data-right-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.rightTab = btn.dataset.rightTab;
+      document.querySelectorAll("[data-right-tab]").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      renderAll();
+    });
+  });
+
+  fetchSnapshot(false).then(schedulePoll);
+})();

@@ -1,0 +1,21 @@
+services:
+  hive-watch:
+    build: .
+    container_name: hive-watch
+    restart: unless-stopped
+    ports:
+      - "8785:8785"
+    environment:
+      DASHBOARD_TITLE: "Hive Watch"
+      NINEROUTER_URL: "http://172.17.0.1:20128"
+      NINEROUTER_COMBO: "hive-free"
+      NINEROUTER_CONTAINER: "9router"
+      NINEROUTER_DB_PATH: "/9router-db/data.sqlite"
+      GITHUB_AUTHOR: "your-github-username"
+      # Set REQUIRE_CF_ACCESS=true when exposing through Cloudflare Tunnel + Access
+      REQUIRE_CF_ACCESS: "false"
+      CF_ACCESS_ALLOWED_EMAILS: ""
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Optional: mount 9Router DB directory read-only for combo & provider metadata
+      - /path/to/9router/db:/9router-db:ro

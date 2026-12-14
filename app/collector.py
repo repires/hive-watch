@@ -1,0 +1,672 @@
+"""Parallel telemetry collector for Hive contributor relays, 9Router, hives, and PRs."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from .config import Config
+
+HIVE_FOOTER_RE = re.compile(r"(?:--|—)\s*hive:\s*backend=(?:opencode|omp)(?:\s|$)")
+
+# Executed ONCE per running Docker relay container.
+CONTAINER_PROBE = r"""
+import json, os, re, shutil, sqlite3, subprocess, sys
+from pathlib import Path
+
+out = {"ok": False}
+p = Path("/home/dev/.config/hive/relay-status.json")
+try:
+    status = json.loads(p.read_text())
+    pid = status["pid"]
+    proc = Path("/proc") / str(pid)
+    cmd = (proc / "cmdline").read_bytes().split(b"\0")
+    if not any(a.endswith(b"/contributor-relay.js") for a in cmd):
+        out["reason"] = "stopped"
+    else:
+        env = {}
+        for entry in (proc / "environ").read_bytes().split(b"\0"):
+            k, _, v = entry.partition(b"=")
+            if k in (b"AGENT_BACKEND", b"AGENT_MODEL", b"HIVE_SESSION"):
+                env[k.decode()] = v.decode(errors="replace")
+        backend = env.get("AGENT_BACKEND") or ""
+        subagents = 0
+        try:
+            if backend.lower().startswith("omp"):
+                base = Path.home() / ".omp" / "agent" / "sessions"
+                if base.exists():
+                    slugs = [d for d in base.iterdir() if d.is_dir()]
+                    hives = [d for d in slugs if "hive-agent-cwd" in d.name]
+                    parents = []
+                    for d in hives or slugs:
+                        parents.extend(d.glob("*.jsonl"))
+                    if parents:
+                        parent = max(parents, key=lambda x: x.stat().st_mtime)
+                        for child in parent.with_suffix("").glob("*.jsonl"):
+                            if child.name == "changes.jsonl":
+                                continue
+                            with child.open("rb") as fh:
+                                fh.seek(0, os.SEEK_END)
+                                fh.seek(max(0, fh.tell() - 65536))
+                                tail = fh.read().decode(errors="replace")
+                            if '"session_exit"' not in tail:
+                                subagents += 1
+        except Exception:
+            subagents = 0
+        out.update({
+            "ok": True,
+            "status": status,
+            "env": env,
+            "subagents": subagents,
+        })
+except (FileNotFoundError, ProcessLookupError):
+    out["reason"] = "stopped"
+except Exception:
+    out["reason"] = "unavailable"
+
+act_path = Path("/home/dev/.config/hive/relay-activity.jsonl")
+activity = []
+if act_path.exists():
+    try:
+        lines = act_path.read_text(errors="replace").splitlines()[-80:]
+        for line in lines:
+            try:
+                d = json.loads(line)
+                if d.get("outcome"):
+                    activity.append(d)
+            except ValueError:
+                pass
+    except OSError:
+        pass
+out["activity"] = activity
+
+try:
+    r = subprocess.run(["tmux", "has-session", "-t", "=contributor"], capture_output=True, timeout=2)
+    out["has_tmux"] = (r.returncode == 0)
+except Exception:
+    out["has_tmux"] = False
+
+sys.stdout.write(json.dumps(out))
+"""
+
+
+def natural_key(name: str) -> list[int | str]:
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name)]
+
+
+def parse_iso_utc(raw: str | None) -> dt.datetime | None:
+    if not raw:
+        return None
+    try:
+        t = dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def parse_9router_logs(log_text: str, configured_models: list[str] | None = None) -> dict[str, Any]:
+    """Parse 9Router container logs into per-model success/failover/error metrics."""
+    ok_counts: Counter[str] = Counter()
+    fail_counts: Counter[str] = Counter()
+    http_errors: Counter[tuple[str, str]] = Counter()
+    headroom_errors = 0
+    latencies: list[int] = []
+
+    for line in log_text.splitlines():
+        if "[HEADROOM]" in line and "skipped" in line:
+            headroom_errors += 1
+        m_ok = re.search(r"\[COMBO\] Model (\S+) succeeded", line)
+        if m_ok:
+            ok_counts[m_ok.group(1)] += 1
+        m_fail = re.search(r"\[COMBO\] Model (\S+) failed, trying next", line)
+        if m_fail:
+            fail_counts[m_fail.group(1)] += 1
+        m_err = re.search(r"ERROR (\d+) · (\S+)", line)
+        if m_err:
+            http_errors[(m_err.group(2), m_err.group(1))] += 1
+        m_done = re.search(r"DONE (\d+)ms", line)
+        if m_done:
+            latencies.append(int(m_done.group(1)))
+
+    all_models = list(OrderedDict.fromkeys((configured_models or []) + list(ok_counts.keys()) + list(fail_counts.keys())))
+    model_rows = []
+    for model in all_models:
+        ok = ok_counts.get(model, 0)
+        fail = fail_counts.get(model, 0)
+        total = ok + fail
+        rate = round((ok / total) * 100, 1) if total else None
+        provider = model.split("/", 1)[0] if "/" in model else "unknown"
+        model_rows.append(
+            {
+                "id": model,
+                "provider": provider,
+                "in_combo": model in (configured_models or []),
+                "succeeded": ok,
+                "failed": fail,
+                "total": total,
+                "success_rate": rate,
+            }
+        )
+    model_rows.sort(key=lambda r: (-r["succeeded"], -r["failed"], r["id"]))
+
+    total_ok = sum(ok_counts.values())
+    total_fail = sum(fail_counts.values())
+    total_attempts = total_ok + total_fail
+    avg_latency_ms = round(sum(latencies) / len(latencies)) if latencies else None
+
+    top_errors = [
+        {"model": m, "status": code, "count": cnt}
+        for (m, code), cnt in http_errors.most_common(10)
+    ]
+
+    return {
+        "succeeded": total_ok,
+        "failed_over": total_fail,
+        "success_rate": round((total_ok / total_attempts) * 100, 1) if total_attempts else None,
+        "avg_latency_ms": avg_latency_ms,
+        "headroom_errors": headroom_errors,
+        "models": model_rows,
+        "top_errors": top_errors,
+    }
+
+
+def normalize_relay(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a raw container probe result into a clean UI-ready relay object."""
+    session = raw["session"]
+    if not raw.get("ok"):
+        reason = raw.get("reason", "unavailable")
+        return {
+            "name": session,
+            "runtime": raw.get("runtime", "Docker"),
+            "backend": "Docker",
+            "provider": "",
+            "model": "",
+            "state": "error",
+            "state_label": "relay stopped" if reason == "stopped" else reason,
+            "hives_ready": 0,
+            "hives_total": 0,
+            "task": None,
+            "subagents": 0,
+            "has_tmux": bool(raw.get("has_tmux")),
+            "subscriptions": [],
+        }
+
+    status = raw["status"]
+    env = raw.get("env") or {}
+    backend = env.get("AGENT_BACKEND") or "OMP"
+    if backend.lower() == "omp":
+        backend = "OMP"
+    elif backend.lower() == "opencode":
+        backend = "OpenCode"
+    model = env.get("AGENT_MODEL") or ""
+    provider = model.partition("/")[0]
+    if provider.lower() == "9router":
+        provider = "9Router"
+
+    subs = status.get("subscriptions") or []
+    ready = sum(1 for s in subs if s.get("readiness") == "connected")
+    total = len(subs)
+    task = status.get("current_task")
+    task_info = None
+
+    if task:
+        repo = (task.get("repository") or "").removeprefix("github/").removeprefix("github.com/")
+        issue = task.get("issue")
+        state = "working"
+        state_label = f"assigned {repo}#{issue}"
+        task_info = {
+            "repo": repo,
+            "issue": issue,
+            "url": f"https://github.com/{repo}/issues/{issue}" if repo and issue else None,
+        }
+    elif status.get("cli_reason"):
+        state = "error"
+        state_label = str(status["cli_reason"])
+    elif status.get("idle_reason"):
+        state = "idle"
+        state_label = f"idle: {status['idle_reason']}"
+    elif subs and ready == 0:
+        state = "error"
+        state_label = "disconnected"
+    else:
+        queue = status.get("queue_state")
+        state = "waiting"
+        state_label = f"waiting ({queue})" if queue and queue != "working" else "waiting"
+
+    return {
+        "name": session,
+        "runtime": raw.get("runtime", "Docker"),
+        "backend": backend,
+        "provider": provider,
+        "model": model,
+        "state": state,
+        "state_label": state_label,
+        "hives_ready": ready,
+        "hives_total": total,
+        "task": task_info,
+        "subagents": int(raw.get("subagents") or 0),
+        "has_tmux": bool(raw.get("has_tmux")),
+        "subscriptions": subs,
+    }
+
+
+def aggregate_hives(relays: list[dict[str, Any]], registry_names: dict[str, str]) -> list[dict[str, Any]]:
+    """Aggregate hive readiness and queue state across all live relays."""
+    hives: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    for relay in relays:
+        for s in relay.get("subscriptions") or []:
+            url = s.get("hive") or ""
+            if not url:
+                continue
+            entry = hives.setdefault(
+                url, {"ready": Counter(), "queue": Counter(), "items": []}
+            )
+            entry["ready"][str(s.get("readiness", "?"))] += 1
+            entry["queue"][str(s.get("queue_state") or "no queue result")] += 1
+            if s.get("actionable_items") is not None:
+                entry["items"].append(s["actionable_items"])
+
+    result = []
+    for rank, (url, entry) in enumerate(hives.items(), start=1):
+        host = url.split("//", 1)[-1].split("/", 1)[0]
+        total = sum(entry["ready"].values())
+        connected = entry["ready"].get("connected", 0)
+        issues = {k: v for k, v in sorted(entry["ready"].items()) if k != "connected"}
+        queues = [
+            {"state": k, "count": v}
+            for k, v in sorted(entry["queue"].items(), key=lambda kv: (kv[0] != "working", -kv[1], kv[0]))
+        ]
+        result.append(
+            {
+                "rank": rank,
+                "name": registry_names.get(host) or host,
+                "host": host,
+                "connected": connected,
+                "total": total,
+                "healthy": total > 0 and connected == total,
+                "issues": issues,
+                "queues": queues,
+                "actionable_items": max(entry["items"]) if entry["items"] else None,
+            }
+        )
+    return result
+
+
+def classify_prs(prs: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Group PRs into dashboard sections inspired by the Hive PR progress board."""
+    groups: dict[str, list[dict[str, Any]]] = {
+        "open_needs_attention": [],
+        "open_active": [],
+        "merged": [],
+        "closed": [],
+    }
+    for pr in prs:
+        state = (pr.get("state") or "").lower()
+        labels = [str(lbl).lower() for lbl in pr.get("labels") or []]
+        if state == "open":
+            if any(
+                key in lbl
+                for lbl in labels
+                for key in ("changes-requested", "needs-decision", "blocked", "action-needed")
+            ):
+                groups["open_needs_attention"].append(pr)
+            else:
+                groups["open_active"].append(pr)
+        elif state == "merged":
+            groups["merged"].append(pr)
+        else:
+            groups["closed"].append(pr)
+    return groups
+
+
+class Collector:
+    """Thread-safe background collector with in-memory snapshot caching."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self._lock = threading.Lock()
+        self._snapshot: dict[str, Any] | None = None
+        self._registry_names: dict[str, str] = {}
+        self._registry_fetched_at: float = 0.0
+        self._prs: list[dict[str, Any]] = []
+        self._prs_error: str | None = None
+        self._prs_fetched_at: float = 0.0
+        self._last_refresh: float = 0.0
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self.refresh_now(force_prs=True)
+        self._thread = threading.Thread(target=self._loop, name="hive-watch-poller", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=3)
+
+    def _loop(self) -> None:
+        while not self._stop_event.wait(self.config.poll_interval_seconds):
+            try:
+                self.refresh_now(force_prs=False)
+            except Exception:
+                pass
+
+    def get_snapshot(self, force: bool = False) -> dict[str, Any]:
+        if force and (time.monotonic() - self._last_refresh) >= 5.0:
+            self.refresh_now(force_prs=True)
+        with self._lock:
+            if self._snapshot is not None:
+                return self._snapshot
+        return self.refresh_now(force_prs=True)
+
+    def _discover_docker_relays(self) -> list[tuple[str, str]]:
+        try:
+            res = subprocess.run(
+                ["docker", "ps", "-a", "--format", "{{.Image}}\t{{.Names}}\t{{.State}}"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=True,
+            )
+        except Exception:
+            return []
+        found: dict[str, str] = {}
+        prefix = self.config.hive_image_prefix
+        managed = self.config.hive_managed_prefix
+        for line in res.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) != 3:
+                continue
+            image, name, state = parts
+            if image == prefix or image.startswith(prefix + ":") or image.startswith(prefix + "@"):
+                if state == "running" or (managed and name.startswith(managed)):
+                    found[name] = state
+        return sorted(found.items(), key=lambda kv: natural_key(kv[0]))
+
+    def _probe_docker_relay(self, item: tuple[str, str]) -> dict[str, Any]:
+        name, state = item
+        rec: dict[str, Any] = {
+            "session": name,
+            "runtime": "Docker",
+            "ok": False,
+            "reason": state if state != "running" else "unavailable",
+            "activity": [],
+            "has_tmux": False,
+        }
+        if state != "running":
+            return rec
+        try:
+            res = subprocess.run(
+                ["docker", "exec", "-i", name, "python3", "-"],
+                input=CONTAINER_PROBE,
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                rec.update(json.loads(res.stdout))
+        except Exception:
+            pass
+        return rec
+
+    def _collect_9router(self) -> dict[str, Any]:
+        info: dict[str, Any] = {
+            "healthy": False,
+            "status": "unreachable",
+            "latency_ms": None,
+            "combo_name": self.config.ninerouter_combo,
+            "combo_strategy": None,
+            "headroom_enabled": None,
+            "active_providers": None,
+            "log_window": self.config.ninerouter_log_since,
+            "telemetry": parse_9router_logs(""),
+        }
+        if not self.config.ninerouter_url:
+            info["status"] = "disabled"
+            return info
+
+        # 1. Fast /api/health probe
+        try:
+            t0 = time.monotonic()
+            with urllib.request.urlopen(f"{self.config.ninerouter_url}/api/health", timeout=3) as r:
+                body = r.read().decode(errors="replace")
+                info["latency_ms"] = round((time.monotonic() - t0) * 1000)
+                info["healthy"] = True
+                info["status"] = "ok"
+                try:
+                    d = json.loads(body)
+                    if d.get("status"):
+                        info["status"] = str(d["status"])
+                except ValueError:
+                    pass
+        except Exception as exc:
+            info["status"] = type(exc).__name__
+
+        # 2. Read-only SQLite metadata (zero secrets read)
+        configured_models: list[str] = []
+        db_path = Path(self.config.ninerouter_db_path)
+        if db_path.exists():
+            try:
+                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
+                try:
+                    row = con.execute(
+                        "SELECT models FROM combos WHERE name = ?", (self.config.ninerouter_combo,)
+                    ).fetchone()
+                    if row and row[0]:
+                        configured_models = json.loads(row[0])
+                    s_row = con.execute("SELECT data FROM settings LIMIT 1").fetchone()
+                    if s_row and s_row[0]:
+                        settings = json.loads(s_row[0])
+                        info["combo_strategy"] = settings.get("comboStrategy")
+                        info["headroom_enabled"] = bool(settings.get("headroomEnabled"))
+                    p_row = con.execute(
+                        "SELECT COUNT(*) FROM providerConnections WHERE isActive = 1"
+                    ).fetchone()
+                    if p_row:
+                        info["active_providers"] = int(p_row[0])
+                finally:
+                    con.close()
+            except Exception:
+                pass
+
+        # 3. Log telemetry via `docker logs --since <window>`
+        log_text = ""
+        if self.config.ninerouter_container:
+            try:
+                res = subprocess.run(
+                    [
+                        "docker",
+                        "logs",
+                        "--since",
+                        self.config.ninerouter_log_since,
+                        self.config.ninerouter_container,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                )
+                log_text = (res.stdout or "") + "\n" + (res.stderr or "")
+            except Exception:
+                pass
+
+        info["telemetry"] = parse_9router_logs(log_text, configured_models)
+        info["combo_model_count"] = len(configured_models)
+        return info
+
+    def _fetch_registry(self) -> dict[str, str]:
+        now = time.monotonic()
+        if self._registry_names and (now - self._registry_fetched_at) < 300:
+            return self._registry_names
+        if not self.config.hive_registry_url:
+            return {}
+        try:
+            with urllib.request.urlopen(self.config.hive_registry_url, timeout=6) as r:
+                names: dict[str, str] = {}
+                for h in json.load(r).get("hives", []):
+                    host = (h.get("dashboardUrl") or "").split("//", 1)[-1].split("/", 1)[0]
+                    hid = h.get("id")
+                    label = f"{h.get('projectName') or h.get('id')} ({h.get('org', '')})"
+                    if host:
+                        names[host] = label
+                    if hid:
+                        names[hid] = label
+                self._registry_names = names
+                self._registry_fetched_at = now
+        except Exception:
+            pass
+        return self._registry_names
+
+    def _fetch_prs(self, force: bool = False) -> tuple[list[dict[str, Any]], str | None]:
+        now = time.monotonic()
+        if not force and self._prs_fetched_at and (now - self._prs_fetched_at) < self.config.pr_poll_interval_seconds:
+            return self._prs, self._prs_error
+        if not self.config.github_author:
+            return [], None
+
+        q = f'is:pr author:{self.config.github_author} ("backend=omp" OR "backend=opencode") in:body'
+        url = (
+            "https://api.github.com/search/issues?"
+            + urllib.parse.urlencode(
+                {"q": q, "sort": "created", "order": "desc", "per_page": min(100, max(30, self.config.github_pr_limit * 2))}
+            )
+        )
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "hive-watch/1.0",
+        }
+        if self.config.github_token:
+            headers["Authorization"] = f"Bearer {self.config.github_token}"
+
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as r:
+                payload = json.load(r)
+            items = []
+            for it in payload.get("items") or []:
+                body = it.get("body") or ""
+                if not HIVE_FOOTER_RE.search(body):
+                    continue
+                repo_url = it.get("repository_url") or ""
+                repo = "/".join(repo_url.rstrip("/").split("/")[-2:]) if repo_url else ""
+                pr_meta = it.get("pull_request") or {}
+                state = "merged" if pr_meta.get("merged_at") else (it.get("state") or "open")
+                items.append(
+                    {
+                        "repo": repo,
+                        "number": it.get("number"),
+                        "ref": f"{repo}#{it.get('number')}",
+                        "title": it.get("title") or "",
+                        "state": state,
+                        "url": it.get("html_url") or "",
+                        "labels": [lbl.get("name", "") for lbl in it.get("labels") or [] if lbl.get("name")],
+                        "created_at": it.get("created_at"),
+                        "updated_at": it.get("updated_at"),
+                    }
+                )
+                if len(items) >= self.config.github_pr_limit:
+                    break
+            self._prs = items
+            self._prs_error = None
+            self._prs_fetched_at = now
+        except Exception as exc:
+            self._prs_error = f"GitHub API error: {type(exc).__name__}"
+            self._prs_fetched_at = now
+        return self._prs, self._prs_error
+
+    def refresh_now(self, force_prs: bool = False) -> dict[str, Any]:
+        t0 = time.monotonic()
+        docker_items = self._discover_docker_relays()
+
+        with ThreadPoolExecutor(max_workers=self.config.max_workers) as pool:
+            fut_reg = pool.submit(self._fetch_registry)
+            fut_9r = pool.submit(self._collect_9router)
+            fut_prs = pool.submit(self._fetch_prs, force_prs)
+            fut_relays = [pool.submit(self._probe_docker_relay, item) for item in docker_items]
+
+            raw_relays = [f.result() for f in fut_relays]
+            registry_names = fut_reg.result()
+            ninerouter = fut_9r.result()
+            prs, prs_error = fut_prs.result()
+
+        relays = [normalize_relay(r) for r in raw_relays]
+        hives = aggregate_hives(relays, registry_names)
+
+        # Strip verbose per-relay subscriptions from response payload to keep JSON compact
+        relay_summaries = [{k: v for k, v in r.items() if k != "subscriptions"} for r in relays]
+        counts = Counter(r["state"] for r in relay_summaries)
+        total_subagents = sum(r["subagents"] for r in relay_summaries)
+
+        # Aggregate recent tasks
+        runs: list[dict[str, Any]] = []
+        for raw in raw_relays:
+            for d in raw.get("activity") or []:
+                ended_dt = parse_iso_utc(d.get("ended_at"))
+                repo = d.get("repo") or ""
+                num = d.get("number")
+                runs.append(
+                    {
+                        "relay": raw["session"],
+                        "outcome": str(d.get("outcome") or ""),
+                        "repo": repo,
+                        "number": num,
+                        "ref": f"{repo}#{num}" if repo and num else repo,
+                        "url": f"https://github.com/{repo}/issues/{num}" if repo and num else None,
+                        "ended_at": d.get("ended_at"),
+                        "started_at": d.get("started_at"),
+                        "_sort": ended_dt or dt.datetime.min.replace(tzinfo=dt.timezone.utc),
+                    }
+                )
+        runs.sort(key=lambda r: r["_sort"], reverse=True)
+        for r in runs:
+            r.pop("_sort", None)
+
+        successes = [r for r in runs if r["outcome"] == "success"][:15]
+        failures = [r for r in runs if r["outcome"] == "failure"][:15]
+
+        snapshot = {
+            "title": self.config.dashboard_title,
+            "generated_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+            "collect_ms": round((time.monotonic() - t0) * 1000),
+            "poll_interval_seconds": self.config.poll_interval_seconds,
+            "summary": {
+                "relays_total": len(relay_summaries),
+                "working": counts.get("working", 0),
+                "waiting": counts.get("waiting", 0),
+                "idle": counts.get("idle", 0),
+                "error": counts.get("error", 0),
+                "subagents": total_subagents,
+                "hives_total": len(hives),
+                "hives_healthy": sum(1 for h in hives if h["healthy"]),
+                "prs_open": sum(1 for p in prs if p["state"] == "open"),
+                "prs_total": len(prs),
+            },
+            "ninerouter": ninerouter,
+            "relays": relay_summaries,
+            "hives": hives,
+            "tasks": {
+                "successes": successes,
+                "failures": failures,
+            },
+            "prs": {
+                "items": prs,
+                "groups": classify_prs(prs),
+                "error": prs_error,
+                "author": self.config.github_author,
+            },
+        }
+        with self._lock:
+            self._snapshot = snapshot
+            self._last_refresh = time.monotonic()
+        return snapshot
