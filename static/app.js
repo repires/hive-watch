@@ -739,7 +739,7 @@
 
     $("detailed-tasks-badge").textContent = `${list.length}/${raw.length}`;
     if (!list.length) {
-      tbody.appendChild(el("tr", {}, el("td", { colspan: 8, class: "empty-cell" }, "No matching tasks in selected window")));
+      tbody.appendChild(el("tr", {}, el("td", { colspan: 9, class: "empty-cell" }, "No matching tasks in selected window")));
       return;
     }
 
@@ -748,6 +748,10 @@
       const ghTone = ghStatusTone(ghCode);
       const ghLabel = t.gh_label || t.outcome || "—";
       const kindTone = t.kind === "fix-pr" ? "violet" : "muted";
+      const provider = t.primary_model && t.primary_model.includes("/")
+        ? t.primary_model.split("/", 1)[0]
+        : "—";
+      const provTone = provider === "nvidia" ? "green" : provider === "openrouter" ? "sky" : "muted";
       const links = el("div", { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap" });
       if (t.url) {
         links.appendChild(el("a", { href: t.url, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, t.ref));
@@ -772,6 +776,7 @@
           el("td", {}, el("span", { class: `pill pill-${ghTone}` }, ghLabel)),
           el("td", {}, el("span", { class: `pill pill-${kindTone} mono`, style: "font-size:11px" }, t.kind || "issue")),
           el("td", { class: "mono", style: "font-size:12px;color:var(--sky);white-space:nowrap" }, t.relay || "—"),
+          el("td", {}, el("span", { class: `pill pill-${provTone} mono`, style: "font-size:11px" }, provider)),
           el("td", {}, formatModelBadge(t.primary_model, t.models, t.model_attribution)),
           el("td", { class: "num mono", style: "font-size:12px" }, t.llm_calls ? String(t.llm_calls) : "—"),
           el("td", {}, links)
