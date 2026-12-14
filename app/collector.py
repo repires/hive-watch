@@ -934,6 +934,12 @@ class Collector:
         for raw in raw_relays:
             for d in raw.get("activity") or []:
                 ended_dt = parse_iso_utc(d.get("ended_at"))
+                started_dt = parse_iso_utc(d.get("started_at"))
+                duration_sec = (
+                    max(0, int((ended_dt - started_dt).total_seconds()))
+                    if ended_dt and started_dt
+                    else None
+                )
                 repo = d.get("repo") or ""
                 num = d.get("number")
                 outcome = str(d.get("outcome") or "")
@@ -951,16 +957,21 @@ class Collector:
                         model_task_ok[pm] += 1
                     elif outcome == "failure":
                         model_task_fail[pm] += 1
+                hub_raw = str(d.get("hub") or "")
+                hub_host = hub_raw.split("//", 1)[-1].split("/", 1)[0] if hub_raw else ""
                 runs.append(
                     {
                         "relay": raw["session"],
                         "outcome": outcome,
+                        "kind": str(d.get("kind") or "issue"),
+                        "hub": registry_names.get(hub_host) or hub_host,
                         "repo": repo,
                         "number": num,
                         "ref": f"{repo}#{num}" if repo and num else repo,
                         "url": f"https://github.com/{repo}/issues/{num}" if repo and num else None,
                         "ended_at": d.get("ended_at"),
                         "started_at": d.get("started_at"),
+                        "duration_sec": duration_sec,
                         "primary_model": pm,
                         "models": attr["models"],
                         "model_attribution": attr["attribution"],
@@ -1000,6 +1011,7 @@ class Collector:
             mrow["prs_total"] = model_prs_total.get(mid, 0)
             mrow["active_relays"] = active_model_counts.get(mid, 0)
 
+        all_recent_tasks = runs[:120]
         successes = [r for r in runs if r["outcome"] == "success"][:50]
         failures = [r for r in runs if r["outcome"] == "failure"][:50]
         work_done = compute_work_done(runs, prs, ninerouter.get("llm_windows"))
@@ -1026,6 +1038,7 @@ class Collector:
             "relays": relay_summaries,
             "hives": hives,
             "tasks": {
+                "all": all_recent_tasks,
                 "successes": successes,
                 "failures": failures,
             },

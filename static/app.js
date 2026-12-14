@@ -10,8 +10,20 @@
     relaySearch: "",
     prFilter: "all",
     rightTab: "hives",
+    taskFilter: "all",
+    taskSearch: "",
     timerId: null,
   };
+
+  function formatDuration(sec) {
+    if (sec === null || sec === undefined) return "—";
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    if (m < 60) return `${m}m ${String(s).padStart(2, "0")}s`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+  }
 
   const WINDOW_MS = {
     "24h": 24 * 3600 * 1000,
@@ -543,6 +555,48 @@
     renderAll();
   }
 
+  function renderDetailedTasks(snap) {
+    const tbody = $("detailed-tasks-body");
+    tbody.replaceChildren();
+    const raw = (snap.tasks && (snap.tasks.all || [...(snap.tasks.successes || []), ...(snap.tasks.failures || [])])) || [];
+    const q = state.taskSearch.trim().toLowerCase();
+    const list = raw.filter((t) => {
+      if (!inSelectedWindow(t.ended_at)) return false;
+      if (state.taskFilter !== "all" && t.outcome !== state.taskFilter) return false;
+      if (q) {
+        const hay = `${t.ref || ""} ${t.relay || ""} ${t.primary_model || ""} ${t.kind || ""} ${t.hub || ""} ${t.outcome || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    $("detailed-tasks-badge").textContent = `${list.length}/${raw.length}`;
+    if (!list.length) {
+      tbody.appendChild(el("tr", {}, el("td", { colspan: 8, class: "empty-cell" }, "No matching tasks in selected window")));
+      return;
+    }
+
+    for (const t of list) {
+      const tone = t.outcome === "success" ? "green" : t.outcome === "failure" ? "red" : "amber";
+      const kindTone = t.kind === "fix-pr" ? "violet" : "muted";
+      const refNode = t.url
+        ? el("a", { href: t.url, target: "_blank", rel: "noopener noreferrer", class: "mono", style: "font-size:12px" }, t.ref)
+        : el("span", { class: "mono", style: "font-size:12px" }, t.ref || "—");
+      tbody.appendChild(
+        el("tr", {},
+          el("td", { class: "meta-text mono", style: "white-space:nowrap", title: t.ended_at || "" }, formatAgo(t.ended_at)),
+          el("td", { class: "mono", style: "white-space:nowrap;font-size:12px;color:var(--text-secondary)" }, formatDuration(t.duration_sec)),
+          el("td", {}, el("span", { class: `pill pill-${tone}` }, t.outcome || "—")),
+          el("td", {}, el("span", { class: `pill pill-${kindTone} mono`, style: "font-size:11px" }, t.kind || "issue")),
+          el("td", { class: "mono", style: "font-size:12px;color:var(--sky);white-space:nowrap" }, t.relay || "—"),
+          el("td", {}, formatModelBadge(t.primary_model, t.models, t.model_attribution)),
+          el("td", { class: "num mono", style: "font-size:12px" }, t.llm_calls ? String(t.llm_calls) : "—"),
+          el("td", {}, refNode)
+        )
+      );
+    }
+  }
+
   function renderAll() {
     if (!state.snapshot) return;
     renderKPIs(state.snapshot);
@@ -551,6 +605,7 @@
     renderRelays(state.snapshot);
     renderPRs(state.snapshot);
     renderHivesAndTasks(state.snapshot);
+    renderDetailedTasks(state.snapshot);
   }
 
   async function fetchSnapshot(force = false) {
@@ -591,6 +646,23 @@
   $("dialog-close").addEventListener("click", () => $("relay-dialog").close());
   $("relay-dialog").addEventListener("click", (e) => {
     if (e.target === e.currentTarget) e.currentTarget.close();
+  });
+
+  $("task-search").addEventListener("input", (e) => {
+    state.taskSearch = e.target.value;
+    renderAll();
+  });
+
+  document.querySelectorAll("[data-task-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.taskFilter = btn.dataset.taskFilter;
+      document.querySelectorAll("[data-task-filter]").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      renderAll();
+    });
   });
 
   document.querySelectorAll("[data-window]").forEach((btn) => {

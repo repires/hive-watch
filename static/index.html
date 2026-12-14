@@ -243,6 +243,47 @@
         </div>
       </section>
     </div>
+
+    <!-- Full-Width Detailed Tasks List -->
+    <section class="card" aria-labelledby="h-detailed-tasks">
+      <div class="card-header">
+        <div class="card-title-group">
+          <h2 id="h-detailed-tasks">Detailed Tasks</h2>
+          <span class="count-badge" id="detailed-tasks-badge">0</span>
+        </div>
+        <div class="filter-bar" role="group" aria-label="Filter detailed tasks by outcome">
+          <button type="button" class="chip active" data-task-filter="all" aria-pressed="true">All</button>
+          <button type="button" class="chip" data-task-filter="success" aria-pressed="false">Success</button>
+          <button type="button" class="chip" data-task-filter="failure" aria-pressed="false">Failure</button>
+        </div>
+      </div>
+
+      <div class="search-row">
+        <label for="task-search" class="visually-hidden">Search tasks by repo, issue, relay, model, or hive</label>
+        <input id="task-search" type="search" class="search-input" placeholder="Search tasks by repo, issue #, relay, model, kind, or hive…">
+      </div>
+
+      <div class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="detailed-tasks-caption">
+        <table class="data-table">
+          <caption id="detailed-tasks-caption" class="visually-hidden">Detailed list of completed relay tasks</caption>
+          <thead>
+            <tr>
+              <th scope="col">Ended</th>
+              <th scope="col">Duration</th>
+              <th scope="col">Outcome</th>
+              <th scope="col">Kind</th>
+              <th scope="col">Relay</th>
+              <th scope="col">Model(s)</th>
+              <th scope="col" class="num">Calls</th>
+              <th scope="col">Task / Issue</th>
+            </tr>
+          </thead>
+          <tbody id="detailed-tasks-body">
+            <tr><td colspan="8" class="empty-cell">Loading tasks…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
   </main>
 
   <dialog id="relay-dialog" class="modal" aria-labelledby="dialog-title">
