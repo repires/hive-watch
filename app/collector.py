@@ -626,6 +626,7 @@ class Collector:
         self._prs: list[dict[str, Any]] = []
         self._prs_error: str | None = None
         self._prs_fetched_at: float = 0.0
+        self._gh_comments: list[dict[str, Any]] = []
         self._last_refresh: float = 0.0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -962,6 +963,58 @@ class Collector:
         except Exception as exc:
             self._prs_error = f"GitHub API error: {type(exc).__name__}"
             self._prs_fetched_at = now
+
+        # Also fetch recent public GitHub comment/review events (1 lightweight call)
+        try:
+            ev_url = f"https://api.github.com/users/{urllib.parse.quote(self.config.github_author)}/events/public?per_page=100"
+            ev_req = urllib.request.Request(ev_url, headers=headers)
+            with urllib.request.urlopen(ev_req, timeout=10) as r:
+                events = json.load(r)
+            comments: list[dict[str, Any]] = []
+            seen_urls: set[str] = set()
+            for ev in events or []:
+                etype = ev.get("type") or ""
+                repo = (ev.get("repo") or {}).get("name") or ""
+                created = ev.get("created_at")
+                payload_ev = ev.get("payload") or {}
+                if etype == "IssueCommentEvent":
+                    issue = payload_ev.get("issue") or {}
+                    comment = payload_ev.get("comment") or {}
+                    c_url = comment.get("html_url") or issue.get("html_url") or ""
+                    if not c_url or c_url in seen_urls:
+                        continue
+                    seen_urls.add(c_url)
+                    is_pr = bool(issue.get("pull_request"))
+                    comments.append(
+                        {
+                            "kind": "pr_comment" if is_pr else "issue_comment",
+                            "repo": repo,
+                            "number": issue.get("number"),
+                            "title": issue.get("title") or "",
+                            "url": c_url,
+                            "created_at": created,
+                        }
+                    )
+                elif etype == "PullRequestReviewCommentEvent":
+                    pr_ev = payload_ev.get("pull_request") or {}
+                    comment = payload_ev.get("comment") or {}
+                    c_url = comment.get("html_url") or pr_ev.get("html_url") or ""
+                    if not c_url or c_url in seen_urls:
+                        continue
+                    seen_urls.add(c_url)
+                    comments.append(
+                        {
+                            "kind": "pr_comment",
+                            "repo": repo,
+                            "number": pr_ev.get("number"),
+                            "title": pr_ev.get("title") or "",
+                            "url": c_url,
+                            "created_at": created,
+                        }
+                    )
+            self._gh_comments = comments
+        except Exception:
+            pass
         return self._prs, self._prs_error
 
     def refresh_now(self, force_prs: bool = False) -> dict[str, Any]:
@@ -1129,6 +1182,7 @@ class Collector:
                 "successes": successes,
                 "failures": failures,
             },
+            "github_comments": self._gh_comments,
             "prs": {
                 "items": prs,
                 "groups": classify_prs(prs),

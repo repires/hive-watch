@@ -10,8 +10,10 @@
     relaySearch: "",
     prFilter: "all",
     rightTab: "hives",
+    taskView: "table",
     taskFilter: "all",
     taskSearch: "",
+    lastDigestMd: "",
     timerId: null,
   };
 
@@ -571,7 +573,149 @@
     }
   }
 
+  function buildRepoDigest(snap) {
+    const byRepo = new Map();
+    const ensure = (repo) => {
+      if (!byRepo.has(repo)) {
+        byRepo.set(repo, { prs: [], prComments: [], issueComments: [], updates: [] });
+      }
+      return byRepo.get(repo);
+    };
+
+    const q = state.taskSearch.trim().toLowerCase();
+    const matchQ = (str) => !q || str.toLowerCase().includes(q);
+
+    for (const pr of (snap.prs && snap.prs.items) || []) {
+      if (!inSelectedWindow(pr.created_at)) continue;
+      if (!matchQ(`${pr.repo} #${pr.number} ${pr.title} ${pr.state}`)) continue;
+      ensure(pr.repo).prs.push(pr);
+    }
+
+    const seenCommentKeys = new Set();
+    for (const c of snap.github_comments || []) {
+      if (!inSelectedWindow(c.created_at)) continue;
+      if (!matchQ(`${c.repo} #${c.number} ${c.title} ${c.kind}`)) continue;
+      const k = `${c.kind}|${c.repo}|${c.url}`;
+      if (seenCommentKeys.has(k)) continue;
+      seenCommentKeys.add(k);
+      if (c.kind === "pr_comment") ensure(c.repo).prComments.push(c);
+      else ensure(c.repo).issueComments.push(c);
+    }
+
+    // Also include completed tasks without matching public events (e.g. PR updates & issue comments)
+    for (const t of (snap.tasks && snap.tasks.all) || []) {
+      if (!inSelectedWindow(t.ended_at)) continue;
+      if (t.outcome !== "success") continue;
+      if (!matchQ(`${t.repo} #${t.number} ${t.gh_label || ""} ${t.relay || ""}`)) continue;
+      if (t.gh_status === "pr_updated") {
+        const g = ensure(t.repo);
+        if (!g.updates.some((x) => x.number === t.number)) g.updates.push(t);
+      } else if (t.gh_status === "comment") {
+        const g = ensure(t.repo);
+        if (!g.issueComments.some((x) => x.number === t.number)) {
+          g.issueComments.push({
+            kind: "issue_comment",
+            repo: t.repo,
+            number: t.number,
+            title: "",
+            url: t.url,
+          });
+        }
+      }
+    }
+
+    return Array.from(byRepo.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }
+
+  function renderByRepoDigest(snap) {
+    const box = $("detailed-tasks-by-repo");
+    box.replaceChildren();
+    const groups = buildRepoDigest(snap);
+    const mdLines = [];
+
+    if (!groups.length) {
+      box.appendChild(el("p", { class: "empty-cell" }, "No repo activity in selected window"));
+      state.lastDigestMd = "";
+      return;
+    }
+
+    for (const [repo, g] of groups) {
+      const card = el("div", { class: "repo-group" }, el("h3", {}, repo));
+      mdLines.push(`**${repo}**`);
+
+      if (g.prs.length) {
+        const line = el("div", { class: "repo-line" }, el("span", { class: "repo-line-label" }, "New PRs:"));
+        const mdParts = [];
+        g.prs.forEach((pr, idx) => {
+          if (idx > 0) line.appendChild(document.createTextNode("·"));
+          const shortTitle = (pr.title || "").slice(0, 36);
+          const tone = pr.state === "merged" ? "violet" : pr.state === "draft" ? "amber" : pr.state === "closed" ? "red" : "green";
+          line.appendChild(
+            el("a", { href: pr.url, target: "_blank", rel: "noopener noreferrer", class: `pill pill-${tone} mono`, style: "font-size:11px" },
+              `#${pr.number} ${shortTitle}`)
+          );
+          mdParts.push(`[#${pr.number} ${shortTitle}](${pr.url})`);
+        });
+        card.appendChild(line);
+        mdLines.push(`- New PRs: ${mdParts.join(" · ")}`);
+      }
+
+      if (g.updates.length) {
+        const line = el("div", { class: "repo-line" }, el("span", { class: "repo-line-label" }, "PR fixes pushed:"));
+        const mdParts = [];
+        g.updates.forEach((u, idx) => {
+          if (idx > 0) line.appendChild(document.createTextNode("·"));
+          line.appendChild(
+            el("a", { href: u.url, target: "_blank", rel: "noopener noreferrer", class: "mono" }, `#${u.number}`)
+          );
+          mdParts.push(`[#${u.number}](${u.url})`);
+        });
+        card.appendChild(line);
+        mdLines.push(`- PR fixes pushed: ${mdParts.join(" · ")}`);
+      }
+
+      if (g.prComments.length) {
+        const line = el("div", { class: "repo-line" }, el("span", { class: "repo-line-label" }, "PR comments:"));
+        const mdParts = [];
+        g.prComments.forEach((c, idx) => {
+          if (idx > 0) line.appendChild(document.createTextNode("·"));
+          line.appendChild(
+            el("a", { href: c.url, target: "_blank", rel: "noopener noreferrer", class: "mono" }, `#${c.number}`)
+          );
+          mdParts.push(`[#${c.number}](${c.url})`);
+        });
+        card.appendChild(line);
+        mdLines.push(`- PR comments: ${mdParts.join(" · ")}`);
+      }
+
+      if (g.issueComments.length) {
+        const line = el("div", { class: "repo-line" }, el("span", { class: "repo-line-label" }, "Issue comments:"));
+        const mdParts = [];
+        g.issueComments.forEach((c, idx) => {
+          if (idx > 0) line.appendChild(document.createTextNode("·"));
+          line.appendChild(
+            el("a", { href: c.url, target: "_blank", rel: "noopener noreferrer", class: "mono" }, `#${c.number}`)
+          );
+          mdParts.push(`[#${c.number}](${c.url})`);
+        });
+        card.appendChild(line);
+        mdLines.push(`- Issue comments: ${mdParts.join(" · ")}`);
+      }
+
+      mdLines.push("");
+      box.appendChild(card);
+    }
+    state.lastDigestMd = mdLines.join("\n").trim();
+  }
+
   function renderDetailedTasks(snap) {
+    const isByRepo = state.taskView === "by_repo";
+    $("detailed-tasks-table-wrap").hidden = isByRepo;
+    $("detailed-tasks-by-repo").hidden = !isByRepo;
+    $("copy-digest-btn").hidden = !isByRepo;
+    if (isByRepo) {
+      renderByRepoDigest(snap);
+    }
     const tbody = $("detailed-tasks-body");
     tbody.replaceChildren();
     const raw = (snap.tasks && (snap.tasks.all || [...(snap.tasks.successes || []), ...(snap.tasks.failures || [])])) || [];
@@ -685,6 +829,31 @@
   $("dialog-close").addEventListener("click", () => $("relay-dialog").close());
   $("relay-dialog").addEventListener("click", (e) => {
     if (e.target === e.currentTarget) e.currentTarget.close();
+  });
+
+  document.querySelectorAll("[data-task-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.taskView = btn.dataset.taskView;
+      document.querySelectorAll("[data-task-view]").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      renderAll();
+    });
+  });
+
+  $("copy-digest-btn").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    if (!state.lastDigestMd) return;
+    try {
+      await navigator.clipboard.writeText(state.lastDigestMd);
+      btn.textContent = "Copied!";
+      setTimeout(() => { btn.textContent = "Copy Markdown"; }, 1800);
+    } catch {
+      btn.textContent = "Copy failed";
+      setTimeout(() => { btn.textContent = "Copy Markdown"; }, 1800);
+    }
   });
 
   $("task-search").addEventListener("input", (e) => {

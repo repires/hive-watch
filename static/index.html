@@ -251,6 +251,11 @@
         <div class="card-title-group">
           <h2 id="h-detailed-tasks">Detailed Tasks</h2>
           <span class="count-badge" id="detailed-tasks-badge">0</span>
+          <div class="filter-bar" role="group" aria-label="Switch Detailed Tasks view">
+            <button type="button" class="chip active" data-task-view="table" aria-pressed="true">Table</button>
+            <button type="button" class="chip" data-task-view="by_repo" aria-pressed="false">By Repo</button>
+          </div>
+          <button type="button" class="btn btn-secondary" id="copy-digest-btn" hidden>Copy Markdown</button>
         </div>
         <div class="filter-bar" role="group" aria-label="Filter detailed tasks by timeframe and GitHub status">
           <button type="button" class="chip active" data-window="24h" aria-pressed="true">24h</button>
@@ -274,7 +279,7 @@
         <input id="task-search" type="search" class="search-input" placeholder="Search tasks by repo, issue #, PR, relay, model, status, or hive…">
       </div>
 
-      <div class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="detailed-tasks-caption">
+      <div id="detailed-tasks-table-wrap" class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="detailed-tasks-caption">
         <table class="data-table">
           <caption id="detailed-tasks-caption" class="visually-hidden">Detailed list of completed relay tasks</caption>
           <thead>
@@ -294,6 +299,8 @@
           </tbody>
         </table>
       </div>
+
+      <div id="detailed-tasks-by-repo" class="repo-digest" hidden></div>
     </section>
   </main>
 

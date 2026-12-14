@@ -531,6 +531,47 @@ a:hover {
   color: var(--text-secondary);
 }
 
+/* By-Repo Digest */
+.repo-digest {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-block-size: 560px;
+  overflow: auto;
+}
+
+.repo-group {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.repo-group h3 {
+  margin: 0;
+  font-size: 14px;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+
+.repo-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.repo-line-label {
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-inline-end: 2px;
+}
+
 /* Native dialog */
 dialog.modal {
   width: min(560px, 92vw);
