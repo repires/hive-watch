@@ -7,6 +7,7 @@ const SECURITY_HEADERS = {
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "no-referrer",
   "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+  "X-Robots-Tag": "noindex, nofollow",
 };
 
 const MAX_INGEST_BYTES = 512 * 1024;
@@ -154,18 +155,29 @@ export default {
     }
 
     if (path === "/api/snapshot" && request.method === "GET") {
+      const cacheKey = new Request(url.origin + "/api/snapshot", { method: "GET" });
+      const cache = caches.default;
+      const requireCfAccess = String(env.REQUIRE_CF_ACCESS ?? "true").toLowerCase() !== "false";
+      if (!requireCfAccess) {
+        const cached = await cache.match(cacheKey);
+        if (cached) return cached;
+      }
       const id = env.SNAPSHOT_DO.idFromName("primary");
       const stub = env.SNAPSHOT_DO.get(id);
       const res = await stub.fetch("https://do/snapshot");
       const body = await res.text();
-      return new Response(body, {
+      const response = new Response(body, {
         status: res.status,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "no-store",
+          "Cache-Control": requireCfAccess ? "no-store" : "public, max-age=15",
           ...SECURITY_HEADERS,
         },
       });
+      if (!requireCfAccess && res.status === 200) {
+        await cache.put(cacheKey, response.clone());
+      }
+      return response;
     }
 
     // Serve static assets from ../static via Workers Static Assets
