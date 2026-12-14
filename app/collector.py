@@ -905,9 +905,17 @@ class Collector:
             image, name, state, status = parts
             if state == "exited" and status.startswith("Exited (0)"):
                 continue
-            if image == prefix or image.startswith(prefix + ":") or image.startswith(prefix + "@"):
-                if state == "running" or (managed and name.startswith(managed)):
-                    found[name] = state
+            image_match = (
+                image == prefix
+                or image.startswith(prefix + ":")
+                or image.startswith(prefix + "@")
+            )
+            name_match = bool(managed) and name.startswith(managed)
+            # Managed relays may run an image referenced by ID or digest
+            # (e.g. a candidate build), which docker ps reports without
+            # the repository prefix; the managed name is authoritative.
+            if (image_match or name_match) and (state == "running" or name_match):
+                found[name] = state
         return sorted(found.items(), key=lambda kv: natural_key(kv[0]))
 
     def _probe_docker_relay(self, item: tuple[str, str]) -> dict[str, Any]:
@@ -936,6 +944,41 @@ class Collector:
             pass
         return rec
 
+    def _probe_9router_health(self) -> tuple[bool, str, int | None]:
+        """GET {ninerouter_url}/api/health with brief retries.
+
+        9Router shares its process with live inference, so under fleet
+        load a health response can take seconds (or reset from a full
+        listen backlog) while inference keeps flowing. A single short
+        attempt flaps the dashboard to "gateway down" in those windows.
+        A truly down gateway refuses instantly on every attempt, so
+        retries do not mask real outages.
+        """
+        attempts = 3
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                t0 = time.monotonic()
+                with urllib.request.urlopen(
+                    f"{self.config.ninerouter_url}/api/health", timeout=5
+                ) as r:
+                    body = r.read().decode(errors="replace")
+                latency_ms = round((time.monotonic() - t0) * 1000)
+                status = "ok"
+                try:
+                    d = json.loads(body)
+                    if d.get("status"):
+                        status = str(d["status"])
+                except ValueError:
+                    pass
+                return True, status, latency_ms
+            except Exception as exc:
+                last_exc = exc
+                if attempt != attempts - 1:
+                    time.sleep(0.5 * (attempt + 1))
+        assert last_exc is not None
+        return False, type(last_exc).__name__, None
+
     def _collect_9router(self) -> dict[str, Any]:
         info: dict[str, Any] = {
             "healthy": False,
@@ -954,22 +997,8 @@ class Collector:
             info["status"] = "disabled"
             return info
 
-        # 1. Fast /api/health probe
-        try:
-            t0 = time.monotonic()
-            with urllib.request.urlopen(f"{self.config.ninerouter_url}/api/health", timeout=3) as r:
-                body = r.read().decode(errors="replace")
-                info["latency_ms"] = round((time.monotonic() - t0) * 1000)
-                info["healthy"] = True
-                info["status"] = "ok"
-                try:
-                    d = json.loads(body)
-                    if d.get("status"):
-                        info["status"] = str(d["status"])
-                except ValueError:
-                    pass
-        except Exception as exc:
-            info["status"] = type(exc).__name__
+        # 1. /api/health probe (brief retries; see _probe_9router_health)
+        info["healthy"], info["status"], info["latency_ms"] = self._probe_9router_health()
 
         # 2. Read-only SQLite metadata (zero secrets read)
         configured_models: list[str] = []

@@ -43,6 +43,28 @@ class TestCollector(unittest.TestCase):
             [("hive-omp-relay-1", "running"), ("hive-omp-relay-3", "exited"), ("hive-omp-relay-4", "restarting")],
         )
 
+    @patch("app.collector.subprocess.run")
+    def test_discover_includes_managed_relays_by_image_id(self, docker_run) -> None:
+        # Candidate builds run by image ID: docker ps reports the short ID,
+        # not the repository prefix. Managed names must still be discovered.
+        docker_run.return_value.stdout = "\n".join(
+            [
+                "0be35fe9a232\thive-omp-relay-1\trunning\tUp 10 minutes",
+                "0be35fe9a232\thive-omp-relay-2\tdead\tDead",
+                "0be35fe9a232\thive-omp-relay-3\texited\tExited (0) 2 minutes ago",
+                "0be35fe9a232\tother-app\trunning\tUp 10 minutes",
+                "ghcr.io/hivecommons/hive-contributor:edge\tvibe-relay-1\trunning\tUp 10 minutes",
+            ]
+        )
+        self.assertEqual(
+            Collector(Config())._discover_docker_relays(),
+            [
+                ("hive-omp-relay-1", "running"),
+                ("hive-omp-relay-2", "dead"),
+                ("vibe-relay-1", "running"),
+            ],
+        )
+
     def test_start_does_not_block_on_first_refresh(self) -> None:
         collector = Collector(Config())
 
@@ -498,6 +520,50 @@ class TestUsageTimeseries(unittest.TestCase):
         self.assertEqual(daily["2026-12-12"]["tokens"], 10)
         self.assertNotIn("2026-10-01", daily)
         self.assertEqual(len(ts["daily"]), 60)
+
+
+class Test9RouterHealthProbe(unittest.TestCase):
+    def _ok_response(self):
+        from unittest.mock import MagicMock
+
+        ctx = MagicMock()
+        ctx.__enter__.return_value.read.return_value = b'{"ok":true}'
+        return ctx
+
+    def test_retries_then_succeeds(self) -> None:
+        collector = Collector(Config())
+        with (
+            patch(
+                "app.collector.urllib.request.urlopen",
+                side_effect=[TimeoutError(), self._ok_response()],
+            ) as urlopen,
+            patch("app.collector.time.sleep") as sleep,
+        ):
+            healthy, status, latency = collector._probe_9router_health()
+        self.assertTrue(healthy)
+        self.assertEqual(status, "ok")
+        self.assertIsInstance(latency, int)
+        self.assertEqual(urlopen.call_count, 2)
+        self.assertEqual(urlopen.call_args_list[0].kwargs["timeout"], 5)
+        sleep.assert_called_once_with(0.5)
+
+    def test_all_attempts_fail_reports_last_error_type(self) -> None:
+        import urllib.error
+
+        collector = Collector(Config())
+        err = urllib.error.URLError("connection refused")
+        with (
+            patch(
+                "app.collector.urllib.request.urlopen",
+                side_effect=[err, err, err],
+            ) as urlopen,
+            patch("app.collector.time.sleep"),
+        ):
+            healthy, status, latency = collector._probe_9router_health()
+        self.assertFalse(healthy)
+        self.assertEqual(status, "URLError")
+        self.assertIsNone(latency)
+        self.assertEqual(urlopen.call_count, 3)
 
 
 if __name__ == "__main__":
