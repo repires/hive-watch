@@ -272,7 +272,7 @@
     let mins = WIN_MINS[winKey] || null;
     if (winKey === "today") {
       const now = new Date();
-      mins = Math.max(1, (now - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 60000);
+      mins = Math.max(1, (now - Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())) / 60000);
     }
     const winName = winKey === "today" ? "elapsed today" : winKey;
     $("u-req-note").textContent = mins ? `${formatCompact(Math.round((u.requests || 0) / mins))} rpm avg over ${winName}` : "";
@@ -597,8 +597,8 @@
     }
   }
 
-  function openRelayDialog(relay) {
-    state.dialogOpenerFkey = `relay:${relay.name}`;
+  function openRelayDialog(relay, openerFkey = `relay:${relay.name}`) {
+    state.dialogOpenerFkey = openerFkey;
     const dlg = $("relay-dialog");
     $("dialog-title").textContent = relay.name;
     const body = $("dialog-body");
@@ -883,8 +883,8 @@
     box.replaceChildren();
     const working = (snap.relays || []).filter((r) => r.state === "working" && r.task);
     working.sort((a, b) => {
-      const ta = Date.parse(a.task.started_at || "") || 0;
-      const tb = Date.parse(b.task.started_at || "") || 0;
+      const ta = Date.parse(a.task.started_at || "") || Number.MAX_SAFE_INTEGER;
+      const tb = Date.parse(b.task.started_at || "") || Number.MAX_SAFE_INTEGER;
       return ta - tb || a.name.localeCompare(b.name);
     });
     $("current-count-badge").textContent = String(working.length);
@@ -905,7 +905,7 @@
         el("span", { class: "pill pill-green" }, "working"),
         refNode,
         t.primary_model ? formatModelBadge(t.primary_model, t.models, t.model_attribution, t.model_scope) : null,
-        el("button", { type: "button", class: "relay-name-btn mono", "data-fkey": `current-relay:${r.name}`, "aria-label": `Relay details for ${r.name}`, onclick: (e) => { e.stopPropagation(); openRelayDialog(r); } }, r.name),
+        el("button", { type: "button", class: "relay-name-btn mono", "data-fkey": `current-relay:${r.name}`, "aria-label": `Relay details for ${r.name}`, onclick: (e) => { e.stopPropagation(); openRelayDialog(r, `current-relay:${r.name}`); } }, r.name),
         el("span", { class: "meta-text mono", title: "Hives connected" }, `${r.hives_ready}/${r.hives_total} hives`),
         r.subagents ? el("span", { class: "pill pill-sky" }, `${r.subagents} subagent${r.subagents === 1 ? "" : "s"}`) : null,
         elapsed));
@@ -918,9 +918,11 @@
     const all = ((snap.tasks || {}).all || []).filter((t) => t.ended_at && inSelectedWindow(t.ended_at));
     const hourly = state.window === "24h" || state.window === "today";
     const bucketMs = hourly ? 3600e3 : 86400e3;
-    const nBuckets = hourly ? 24 : state.window === "7d" ? 7 : 30;
+    const nBuckets = hourly ? 24 : state.window === "7d" ? 7 : state.window === "60d" ? 60 : 30;
     const now = Date.now();
-    const start = now - nBuckets * bucketMs;
+    const start = state.window === "today"
+      ? Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate())
+      : now - nBuckets * bucketMs;
     const ok = new Array(nBuckets).fill(0);
     const fail = new Array(nBuckets).fill(0);
     let totOk = 0;
@@ -1648,11 +1650,10 @@
   } catch { /* storage unavailable */ }
   function applyTheme(pref) {
     const root = document.documentElement;
-    if (pref === "auto") delete root.dataset.theme;
-    else root.dataset.theme = pref;
     const resolved = pref === "auto"
       ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
       : pref;
+    root.dataset.theme = resolved;
     root.style.colorScheme = resolved;
     const btn = $("theme-btn");
     const label = { auto: "Theme: Auto", dark: "Theme: Dark", light: "Theme: Light" }[pref];

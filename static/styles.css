@@ -1167,51 +1167,8 @@ html {
   }
 }
 
-/* Light scheme — same semantic tokens, AA-checked values */
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) {
-    color-scheme: light;
-    --bg-canvas: #f4f6f9;
-    --bg-card: #ffffff;
-    --bg-surface: #edf1f6;
-    --bg-hover: #e1e8f0;
-    --border: #c3cfdd;
-    --border-strong: #64748b;
-    --control-border: #51627a;
-    --text-primary: #14202e;
-    --text-secondary: #3d5269;
-    --text-muted: #4d657d;
-    --green: #177245;
-    --green-bg: rgba(23, 114, 69, 0.12);
-    --amber: #8a5a00;
-    --amber-bg: rgba(245, 164, 0, 0.18);
-    --red: #c0272d;
-    --red-bg: rgba(201, 39, 45, 0.10);
-    --red-pill-text: #b4232b;
-    --sky: #0969da;
-    --sky-bg: rgba(9, 105, 218, 0.10);
-    --sky-bg-strong: rgba(9, 105, 218, 0.14);
-    --violet: #7c3aed;
-    --violet-bg: rgba(124, 58, 237, 0.10);
-    --orange: #bc4c00;
-    --accent: #f0b429;
-    --on-accent: #0b0f17;
-    --bg-table: #ffffff;
-    --bg-thead: #eef1f6;
-    --border-soft: rgba(20, 32, 46, 0.12);
-    --track: #d8e0ea;
-    --code-bg: #eef1f6;
-    --code-text: #14202e;
-    --seg-active: #d7e3f2;
-    --row-selected: rgba(9, 105, 218, 0.10);
-    --topbar-bg: rgba(255, 255, 255, 0.92);
-    --backdrop: rgba(20, 32, 46, 0.45);
-    --danger-border: rgba(201, 39, 45, 0.45);
-    --danger-text: #8f1d22;
-    --scrollbar-thumb: #9db4cc;
-    --scrollbar-track: #edf1f6;
-  }
-}
+/* Light tokens live in the explicit [data-theme="light"] block below;
+   theme-init.js resolves the scheme (saved pref or media) before paint. */
 
 :root[data-theme="dark"] {
   color-scheme: dark;
