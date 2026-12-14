@@ -211,17 +211,26 @@
 
   function formatModelBadge(primary, models, attribution) {
     if (!primary) return el("span", { class: "meta-text" }, "—");
-    const extra = Math.max(0, (models || []).length - 1);
-    const tipParts = (models || []).map((m) => `${m.id} (${m.calls} calls)`);
-    if (attribution === "window") tipParts.push("source: shared pool window");
-    else if (attribution === "exact") tipParts.push("source: exact relay key");
-    const tip = tipParts.join(" · ") || primary;
-    const tone = primary.startsWith("nvidia/") ? "green" : primary.startsWith("openrouter/") ? "sky" : "muted";
-    const wrap = el("span", { style: "display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap", title: tip },
-      el("span", { class: `pill pill-${tone} mono`, style: "font-size:11px" }, shortModelName(primary))
-    );
-    if (extra > 0) {
-      wrap.appendChild(el("span", { class: "pill pill-muted mono", style: "font-size:10px" }, `+${extra}`));
+    const list = (models && models.length) ? models : [{ id: primary, calls: 0 }];
+    const sourceNote = attribution === "exact"
+      ? "exact relay key"
+      : attribution === "window"
+        ? "shared pool window"
+        : "";
+    const wrap = el("span", {
+      style: "display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap",
+      title: sourceNote ? `Source: ${sourceNote}` : primary,
+    });
+    for (const m of list) {
+      const tone = m.id.startsWith("nvidia/") ? "green" : m.id.startsWith("openrouter/") ? "sky" : "muted";
+      const label = m.calls ? `${shortModelName(m.id)} (${m.calls})` : shortModelName(m.id);
+      wrap.appendChild(
+        el("span", {
+          class: `pill pill-${tone} mono`,
+          style: "font-size:11px",
+          title: `${m.id}${m.calls ? ` · ${m.calls} calls` : ""}${sourceNote ? ` · ${sourceNote}` : ""}`,
+        }, label)
+      );
     }
     return wrap;
   }
