@@ -231,11 +231,45 @@
     if (tel.avg_latency_ms !== null && tel.avg_latency_ms !== undefined) {
       metaRow.appendChild(el("span", { class: "pill pill-sky mono" }, `avg ${(tel.avg_latency_ms / 1000).toFixed(1)}s`));
     }
-    if (nr.headroom_enabled !== null && nr.headroom_enabled !== undefined) {
-      const hrBad = nr.headroom_enabled && (tel.headroom_errors || 0) > 0;
+
+    const ts = nr.token_saver;
+    if (ts) {
+      const rtk = ts.rtk || {};
       metaRow.appendChild(
-        el("span", { class: `pill pill-${hrBad ? "red" : "muted"}` },
-          hrBad ? `Headroom errors: ${tel.headroom_errors}` : `Headroom: ${nr.headroom_enabled ? "on" : "off"}`)
+        el("span", {
+          class: `pill pill-${rtk.enabled ? "green" : "muted"} mono`,
+          title: "RTK: Compress tool output (git/grep/ls/logs)",
+        }, `⚡ RTK: ${rtk.enabled ? (rtk.hits ? `on (${rtk.hits})` : "on") : "off"}`)
+      );
+
+      const hr = ts.headroom || {};
+      const hrTone = !hr.enabled ? "muted" : hr.healthy ? "green" : "red";
+      const hrText = !hr.enabled
+        ? "Headroom: off"
+        : hr.healthy
+          ? `Headroom: on${hr.version ? ` v${hr.version}` : ""}${hr.tokens_saved ? ` (-${formatCompact(hr.tokens_saved)} tok)` : ""}`
+          : `Headroom: down${hr.errors ? ` (${hr.errors} err)` : ""}`;
+      metaRow.appendChild(
+        el("span", {
+          class: `pill pill-${hrTone} mono`,
+          title: `Headroom: Compress prompts via /v1/compress (${hr.calls || 0} calls in window)`,
+        }, hrText)
+      );
+
+      const cav = ts.caveman || {};
+      metaRow.appendChild(
+        el("span", {
+          class: `pill pill-${cav.enabled ? "green" : "muted"} mono`,
+          title: "Caveman: Terse output system prompt (~65% fewer output tokens)",
+        }, `Caveman: ${cav.enabled ? (cav.level || "on") : "off"}`)
+      );
+
+      const pony = ts.ponytail || {};
+      metaRow.appendChild(
+        el("span", {
+          class: `pill pill-${pony.enabled ? "green" : "muted"} mono`,
+          title: "Ponytail: Minimal code bias (YAGNI, stdlib first)",
+        }, `Ponytail: ${pony.enabled ? (pony.level || "on") : "off"}`)
       );
     }
 

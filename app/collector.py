@@ -121,11 +121,27 @@ def parse_9router_logs(log_text: str, configured_models: list[str] | None = None
     fail_counts: Counter[str] = Counter()
     http_errors: Counter[tuple[str, str]] = Counter()
     headroom_errors = 0
+    headroom_calls = 0
+    headroom_tokens_saved = 0
+    rtk_hits = 0
+    caveman_hits = 0
+    ponytail_hits = 0
     latencies: list[int] = []
 
     for line in log_text.splitlines():
         if "[HEADROOM]" in line and "skipped" in line:
             headroom_errors += 1
+        m_hr = re.search(r"\[HEADROOM\].*delta=(\d+)", line)
+        if m_hr:
+            headroom_calls += 1
+            headroom_tokens_saved += int(m_hr.group(1))
+        m_rtk = re.search(r"RTK:(\d+)", line)
+        if m_rtk:
+            rtk_hits += int(m_rtk.group(1))
+        if "CAVEMAN:" in line:
+            caveman_hits += 1
+        if "PONYTAIL:" in line:
+            ponytail_hits += 1
         m_ok = re.search(r"\[COMBO\] Model (\S+) succeeded", line)
         if m_ok:
             ok_counts[m_ok.group(1)] += 1
@@ -182,6 +198,11 @@ def parse_9router_logs(log_text: str, configured_models: list[str] | None = None
         "success_rate": round((total_ok / total_attempts) * 100, 1) if total_attempts else None,
         "avg_latency_ms": avg_latency_ms,
         "headroom_errors": headroom_errors,
+        "headroom_calls": headroom_calls,
+        "headroom_tokens_saved": headroom_tokens_saved,
+        "rtk_hits": rtk_hits,
+        "caveman_hits": caveman_hits,
+        "ponytail_hits": ponytail_hits,
         "models": model_rows,
         "top_errors": top_errors,
     }
@@ -651,6 +672,13 @@ class Collector:
         # 2. Read-only SQLite metadata (zero secrets read)
         configured_models: list[str] = []
         llm_windows: dict[str, dict[str, int]] = {}
+        token_saver: dict[str, Any] = {
+            "rtk": {"enabled": False},
+            "headroom": {"enabled": False, "healthy": False, "version": None},
+            "caveman": {"enabled": False, "level": None},
+            "ponytail": {"enabled": False, "level": None},
+        }
+        headroom_url = ""
         db_path = Path(self.config.ninerouter_db_path)
         if db_path.exists():
             try:
@@ -666,6 +694,13 @@ class Collector:
                         settings = json.loads(s_row[0])
                         info["combo_strategy"] = settings.get("comboStrategy")
                         info["headroom_enabled"] = bool(settings.get("headroomEnabled"))
+                        headroom_url = str(settings.get("headroomUrl") or "").rstrip("/")
+                        token_saver["rtk"]["enabled"] = bool(settings.get("rtkEnabled", True))
+                        token_saver["headroom"]["enabled"] = bool(settings.get("headroomEnabled"))
+                        token_saver["caveman"]["enabled"] = bool(settings.get("cavemanEnabled"))
+                        token_saver["caveman"]["level"] = settings.get("cavemanLevel") or ("full" if settings.get("cavemanEnabled") else None)
+                        token_saver["ponytail"]["enabled"] = bool(settings.get("ponytailEnabled"))
+                        token_saver["ponytail"]["level"] = settings.get("ponytailLevel") or ("full" if settings.get("ponytailEnabled") else None)
                     p_row = con.execute(
                         "SELECT COUNT(*) FROM providerConnections WHERE isActive = 1"
                     ).fetchone()
@@ -746,7 +781,24 @@ class Collector:
             except Exception:
                 pass
 
+        # Optional live health probe of Headroom compression service (never expose internal URL)
+        if token_saver["headroom"]["enabled"] and headroom_url:
+            try:
+                with urllib.request.urlopen(f"{headroom_url}/health", timeout=2) as hr:
+                    hd = json.loads(hr.read().decode(errors="replace"))
+                    token_saver["headroom"]["healthy"] = (hd.get("status") == "healthy")
+                    token_saver["headroom"]["version"] = hd.get("version")
+            except Exception:
+                token_saver["headroom"]["healthy"] = False
+
         info["telemetry"] = parse_9router_logs(log_text, configured_models)
+        token_saver["rtk"]["hits"] = info["telemetry"]["rtk_hits"]
+        token_saver["headroom"]["calls"] = info["telemetry"]["headroom_calls"]
+        token_saver["headroom"]["tokens_saved"] = info["telemetry"]["headroom_tokens_saved"]
+        token_saver["headroom"]["errors"] = info["telemetry"]["headroom_errors"]
+        token_saver["caveman"]["hits"] = info["telemetry"]["caveman_hits"]
+        token_saver["ponytail"]["hits"] = info["telemetry"]["ponytail_hits"]
+        info["token_saver"] = token_saver
         info["combo_model_count"] = len(configured_models)
         return info
 
