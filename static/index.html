@@ -108,7 +108,22 @@
         <div id="sources-row" class="nr-meta-row" role="group" aria-label="Collector source health"></div>
       </section>
 
-      <section class="card" aria-labelledby="h-current">
+            <section class="card" aria-labelledby="h-concurrency">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 id="h-concurrency">Concurrent Working Relays</h2>
+            <span class="count-badge" id="concurrency-badge">—</span>
+          </div>
+          <span class="meta-text" id="concurrency-summary"></span>
+        </div>
+        <div class="concurrency-metrics" id="concurrency-metrics" role="group" aria-label="Concurrency metrics for the selected window"></div>
+        <div id="concurrency-chart" class="spark-wrap">
+          <p class="empty-cell">Loading…</p>
+        </div>
+        <p class="meta-text" id="concurrency-note"></p>
+      </section>
+
+<section class="card" aria-labelledby="h-current">
         <div class="card-header">
           <div class="card-title-group">
             <h2 id="h-current">Currently Working</h2>

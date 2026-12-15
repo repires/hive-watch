@@ -1087,6 +1087,115 @@
     }
   }
 
+  function renderConcurrency(snap) {
+    const chart = $("concurrency-chart");
+    const metricsBox = $("concurrency-metrics");
+    const badge = $("concurrency-badge");
+    const summaryEl = $("concurrency-summary");
+    const noteEl = $("concurrency-note");
+    if (!chart || !metricsBox) return;
+    chart.replaceChildren();
+    metricsBox.replaceChildren();
+    const conc = snap.concurrency || null;
+    const win = conc && conc.windows ? (conc.windows[state.window] || conc.windows.all) : null;
+    const cur = (conc && conc.current) || {};
+    const relaysTotal = Number(cur.relays_total || (snap.summary || {}).relays_total || 0);
+    const winLabel = state.window === "all" ? "all retained history" : state.window === "today" ? "today" : state.window;
+    if (!conc || !win) {
+      badge.textContent = "—";
+      summaryEl.textContent = "";
+      noteEl.textContent = "Waiting for collector concurrency data…";
+      chart.appendChild(el("p", { class: "empty-cell" }, "No concurrency data in this snapshot (collector not updated yet)."));
+      return;
+    }
+    const tile = (label, value, sub) => el("div", { class: "conc-tile" },
+      el("span", { class: "conc-tile-label" }, label),
+      el("span", { class: "conc-tile-value" }, value),
+      sub ? el("span", { class: "conc-tile-sub" }, sub) : null);
+    metricsBox.appendChild(tile("Peak concurrent", String(win.peak), win.peak_at ? "at " + fmtBucket(win.peak_at, true) : null));
+    metricsBox.appendChild(tile("p95 concurrent", String(win.p95), "exceeded 5% of the time"));
+    metricsBox.appendChild(tile("Average", Number(win.mean || 0).toFixed(1), win.busy_pct != null ? win.busy_pct + "% of time busy" : null));
+    metricsBox.appendChild(tile("Hives worked at once", String(win.peak_hives || 0), "avg " + Number(win.mean_hives || 0).toFixed(1)));
+    metricsBox.appendChild(tile("Spare at peak", String(win.spare_at_peak), "of " + relaysTotal + " relays"));
+    metricsBox.appendChild(tile("Fleet to cover peak", String(win.peak), "now " + relaysTotal + " · spare " + cur.open + " open"));
+    badge.textContent = win.peak + " peak";
+    const covStart = conc.coverage_start ? fmtBucket(conc.coverage_start, true) : null;
+    summaryEl.textContent = win.tasks ? (winLabel + " · " + win.tasks + " tasks" + (win.truncated && covStart ? " · history starts " + covStart : "")) : winLabel;
+    noteEl.textContent = "Fleet sizing: keep at least " + win.peak + " relays available to cover every moment in this window (" + win.p95 + " covered 95% of the time). " + (win.saturated_pct > 0 ? "The fleet was fully busy " + win.saturated_pct + "% of this window, so true demand may exceed the observed peak. " : "") + "Bars = peak concurrent in bucket, line = average, dashed red = current fleet (" + relaysTotal + "). Derived from task start/end times; older windows are limited to retained relay activity.";
+    const genMs = Date.parse(snap.generated_at) || Date.now();
+    let wstart = null;
+    if (state.window === "today") {
+      const d = new Date(genMs);
+      wstart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    } else if (WINDOW_MS[state.window]) {
+      wstart = genMs - WINDOW_MS[state.window];
+    }
+    const bucketMs = (Number(conc.bucket_seconds) || 900) * 1000;
+    const buckets = (conc.series || []).filter((b) => {
+      const bt = Date.parse(b.t);
+      if (Number.isNaN(bt)) return false;
+      return !wstart || bt + bucketMs > wstart;
+    });
+    if (!buckets.length) {
+      chart.appendChild(el("p", { class: "empty-cell" }, "No concurrency history in this window yet."));
+      return;
+    }
+    const hourlyFmt = bucketMs < 86400e3;
+    const W = 640;
+    const H = 140;
+    const base = 112;
+    const plotH = 92;
+    const maxV = Math.max(1, relaysTotal, ...buckets.map((b) => Number(b.peak) || 0));
+    const y = (v) => base - (v / maxV) * plotH;
+    const barW = W / buckets.length;
+    const svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none" });
+    svg.appendChild(svgEl("line", { x1: 0, y1: base, x2: W, y2: base, style: "stroke:var(--border-strong)", "stroke-width": 1 }));
+    if (relaysTotal > 0) {
+      const fy = y(relaysTotal).toFixed(1);
+      svg.appendChild(svgEl("line", { x1: 0, y1: fy, x2: W, y2: fy, style: "stroke:var(--red)", "stroke-width": 1.5, "stroke-dasharray": "5 4" }));
+      svg.appendChild(svgEl("text", { x: W - 4, y: Math.max(10, y(relaysTotal) - 4).toFixed(1), "text-anchor": "end", style: "fill:var(--red);font-size:11px" }, "fleet " + relaysTotal));
+    }
+    buckets.forEach((b, i) => {
+      const peak = Number(b.peak) || 0;
+      if (!peak) return;
+      const r = svgEl("rect", { x: (i * barW + 1).toFixed(1), y: y(peak).toFixed(1), width: Math.max(1, barW - 2).toFixed(1), height: (base - y(peak)).toFixed(1), style: "fill:var(--sky)", "fill-opacity": "0.55" });
+      r.appendChild(svgEl("title", {}, fmtBucket(b.t, hourlyFmt) + ": peak " + peak + ", avg " + (b.avg != null ? b.avg : "—")));
+      svg.appendChild(r);
+    });
+    const points = buckets.map((b, i) => ((i + 0.5) * barW).toFixed(1) + "," + y(Number(b.avg) || 0).toFixed(1)).join(" ");
+    svg.appendChild(svgEl("polyline", { points: points, fill: "none", style: "stroke:var(--amber)", "stroke-width": 2 }));
+    buckets.forEach((b, i) => {
+      const c = svgEl("circle", { cx: ((i + 0.5) * barW).toFixed(1), cy: y(Number(b.avg) || 0).toFixed(1), r: 2.5, style: "fill:var(--amber)" });
+      c.appendChild(svgEl("title", {}, fmtBucket(b.t, hourlyFmt) + ": avg " + (b.avg != null ? b.avg : "—")));
+      svg.appendChild(c);
+    });
+    const first = fmtBucket(buckets[0].t, hourlyFmt);
+    const last = fmtBucket(buckets[buckets.length - 1].t, hourlyFmt);
+    const chartPeak = Math.max(...buckets.map((b) => Number(b.peak) || 0));
+    const summary = "Concurrent working relays (" + winLabel + ", " + first + " to " + last + " local): peak " + win.peak + " (p95 " + win.p95 + ", average " + Number(win.mean || 0).toFixed(1) + ") against a fleet of " + relaysTotal + ". " + (win.peak_hives || 0) + " distinct hives were worked at the same moment at peak.";
+    const svgWrap = el("div", { role: "img", "aria-label": summary, "aria-describedby": "concurrency-data concurrency-legend" });
+    svgWrap.appendChild(svg);
+    chart.appendChild(svgWrap);
+    chart.appendChild(el("div", { class: "chart-axis", "aria-hidden": "true" },
+      el("span", {}, first),
+      el("span", {}, "peak " + chartPeak + " · fleet " + relaysTotal),
+      el("span", {}, last)));
+    chart.appendChild(el("details", { class: "chart-data", id: "concurrency-data" },
+      el("summary", {}, "Data table (exact bucket values)"),
+      el("table", {},
+        el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Bucket"), el("th", { scope: "col" }, "Peak concurrent"), el("th", { scope: "col" }, "Avg concurrent"))),
+        el("tbody", {}, ...buckets.map((b) => el("tr", {},
+          el("td", {}, fmtBucket(b.t, hourlyFmt)),
+          el("td", {}, String(b.peak != null ? b.peak : "—")),
+          el("td", {}, String(b.avg != null ? b.avg : "—"))))))));
+    chart.appendChild(el("div", { class: "meta-text", id: "concurrency-legend" },
+      el("span", { style: "color:var(--sky)" }, "■ peak in bucket"),
+      " · ",
+      el("span", { style: "color:var(--amber)" }, "— average"),
+      " · ",
+      el("span", { style: "color:var(--red)" }, "- - current fleet")));
+  }
+
   function renderSpark(snap) {
     const wrap = $("spark-wrap");
     wrap.replaceChildren();
@@ -1501,6 +1610,7 @@
     memo("kpis", [snap.summary, snap.ninerouter, snap.work_done, snap.prs, snap.tasks, snap.generated_at, state.window], () => renderKPIs(snap));
     memo("attention", [snap.summary, snap.relays, snap.hives, snap.prs, snap.ninerouter, snap.work_done, snap.generated_at], () => renderAttention(snap));
     memo("spark", [snap.tasks, state.window], () => renderSpark(snap));
+    memo("concurrency", [snap.concurrency, state.window], () => renderConcurrency(snap));
     memo("recentFailures", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentFailures(snap));
     memo("recentSuccesses", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentSuccesses(snap));
     memo("currentWorking", [snap.relays, snap.generated_at], () => renderCurrentWorking(snap));

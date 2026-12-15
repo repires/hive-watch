@@ -15,6 +15,7 @@ from app.collector import (
     attribute_pr_models,
     build_usage_index,
     attribute_task_models,
+    compute_concurrency,
     compute_work_done,
     merge_model_failures,
     natural_key,
@@ -612,6 +613,13 @@ class TestUsageIndexAndSnapshotShape(unittest.TestCase):
         self.assertEqual(models["prov/model-a"]["tasks_ok"], 1)
         self.assertEqual(models["prov/model-b"]["tasks_ok"], 0)
         self.assertEqual(models["prov/model-b"]["tasks_fail"], 0)
+        self.assertEqual(
+            set(snap["concurrency"]),
+            {"coverage_start", "coverage_end", "bucket_seconds", "series", "windows", "current"},
+        )
+        # 2 completed activity intervals + 1 currently-running task.
+        self.assertEqual(snap["concurrency"]["windows"]["all"]["tasks"], 3)
+        self.assertEqual(snap["concurrency"]["current"]["working"], 1)
 
 
     def test_refresh_attaches_subagent_totals_to_tasks(self) -> None:
@@ -860,6 +868,92 @@ class TestSubagentsForWindow(unittest.TestCase):
         sessions = [{"started_at": "not-a-date", "ended_at": "also-bad", "subagents": 7}]
         self.assertEqual(subagents_for_window(sessions, "2026-12-14T10:10:00Z", None), 0)
         self.assertEqual(subagents_for_window(sessions, "garbage", None), 0)
+
+
+class TestComputeConcurrency(unittest.TestCase):
+    @staticmethod
+    def _t(hour: int, minute: int = 0) -> dt.datetime:
+        return dt.datetime(2026, 12, 15, hour, minute, tzinfo=dt.timezone.utc)
+
+    def _overlapping(self):
+        return [
+            (self._t(10), self._t(11), "hive-a"),
+            (self._t(10, 30), self._t(11, 30), "hive-a"),
+            (self._t(10, 45), self._t(11, 15), "hive-b"),
+        ]
+
+    def test_peak_mean_percentiles_and_hives(self) -> None:
+        out = compute_concurrency(
+            self._overlapping(), now=self._t(12), relays_total=25, working=1, waiting=24
+        )
+        win = out["windows"]["all"]
+        self.assertEqual(win["peak"], 3)
+        self.assertEqual(win["peak_at"], "2026-12-15T10:45:00.000Z")
+        self.assertEqual(win["mean"], 1.25)
+        self.assertEqual(win["p50"], 1)
+        self.assertEqual(win["p95"], 3)
+        self.assertEqual(win["busy_pct"], 75.0)
+        self.assertEqual(win["utilization_pct"], 5.0)
+        self.assertEqual(win["spare_at_peak"], 22)
+        self.assertEqual(win["peak_hives"], 2)
+        self.assertEqual(win["mean_hives"], 1.0)
+        self.assertEqual(win["tasks"], 3)
+        self.assertFalse(win["truncated"])
+        self.assertEqual(out["current"]["open"], 24)
+
+    def test_back_to_back_tasks_do_not_overlap(self) -> None:
+        out = compute_concurrency(
+            [(self._t(10), self._t(11), "hive-a"), (self._t(11), self._t(12), "hive-b")],
+            now=self._t(12),
+            relays_total=4,
+        )
+        win = out["windows"]["all"]
+        self.assertEqual(win["peak"], 1)
+        self.assertEqual(win["mean"], 1.0)
+
+    def test_series_buckets(self) -> None:
+        out = compute_concurrency(self._overlapping(), now=self._t(12), relays_total=25)
+        self.assertEqual(out["bucket_seconds"], 900)
+        by_t = {b["t"]: b for b in out["series"]}
+        self.assertEqual(by_t["2026-12-15T10:00:00.000Z"], {"t": "2026-12-15T10:00:00.000Z", "peak": 1, "avg": 1.0})
+        self.assertEqual(by_t["2026-12-15T10:45:00.000Z"]["peak"], 3)
+        self.assertEqual(by_t["2026-12-15T11:30:00.000Z"]["peak"], 0)
+
+    def test_windows_truncated_to_coverage(self) -> None:
+        out = compute_concurrency(
+            [(self._t(10), self._t(11), "hive-a")],
+            now=self._t(20),
+            relays_total=4,
+        )
+        self.assertTrue(out["windows"]["24h"]["truncated"])
+        self.assertEqual(out["windows"]["24h"]["peak"], 1)
+        self.assertEqual(out["windows"]["today"]["tasks"], 1)
+        later = compute_concurrency(
+            [(self._t(10), self._t(11), "hive-a")],
+            now=dt.datetime(2026, 12, 16, 12, tzinfo=dt.timezone.utc),
+            relays_total=4,
+        )
+        self.assertEqual(later["windows"]["today"]["tasks"], 0)
+        self.assertEqual(later["windows"]["today"]["peak"], 0)
+
+    def test_saturation_against_fleet_size(self) -> None:
+        out = compute_concurrency(self._overlapping(), now=self._t(12), relays_total=2)
+        self.assertEqual(out["windows"]["all"]["saturated_pct"], 37.5)
+        self.assertEqual(out["windows"]["all"]["spare_at_peak"], -1)
+
+    def test_empty_and_degenerate_intervals(self) -> None:
+        out = compute_concurrency([], now=self._t(12), relays_total=4)
+        self.assertEqual(out["series"], [])
+        self.assertIsNone(out["coverage_start"])
+        self.assertEqual(out["windows"]["all"]["peak"], 0)
+        self.assertEqual(out["windows"]["all"]["spare_at_peak"], 4)
+        degenerate = compute_concurrency(
+            [(self._t(11), self._t(11), "hive-a"), (self._t(10), self._t(13), "hive-a")],
+            now=self._t(12),
+            relays_total=4,
+        )
+        self.assertEqual(degenerate["windows"]["all"]["tasks"], 1)
+        self.assertEqual(degenerate["windows"]["all"]["peak"], 1)
 
 
 if __name__ == "__main__":

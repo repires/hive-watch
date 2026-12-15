@@ -786,6 +786,210 @@ def compute_work_done(
     return out
 
 
+def compute_concurrency(
+    intervals: list[tuple[dt.datetime, dt.datetime, str]],
+    *,
+    now: dt.datetime,
+    relays_total: int = 0,
+    working: int = 0,
+    waiting: int = 0,
+    idle: int = 0,
+    error: int = 0,
+) -> dict[str, Any]:
+    """Exact concurrent-working-relays history from task intervals.
+
+    Intervals are (started_at, ended_at, hive_label) triples from completed
+    relay activity plus currently-running tasks (ended at now). A sweep
+    line over interval start/end events gives time-weighted mean/percentiles
+    and the true peak overlap: the fleet size that would have covered every
+    moment in the window. Windows reaching before the retained activity are
+    flagged truncated so a short history is never read as a quiet week.
+    """
+    clean: list[tuple[dt.datetime, dt.datetime, str]] = []
+    for start, end, hub in intervals:
+        if start is None or end is None:
+            continue
+        if end > now:
+            end = now
+        if end > start:
+            clean.append((start, end, hub or ""))
+
+    cutoffs: dict[str, dt.datetime | None] = {
+        "today": now.replace(hour=0, minute=0, second=0, microsecond=0),
+        "24h": now - dt.timedelta(hours=24),
+        "7d": now - dt.timedelta(days=7),
+        "30d": now - dt.timedelta(days=30),
+        "60d": now - dt.timedelta(days=60),
+        "all": None,
+    }
+    current = {
+        "working": working,
+        "waiting": waiting,
+        "idle": idle,
+        "error": error,
+        "relays_total": relays_total,
+        "open": relays_total - working - error,
+    }
+
+    def empty_window(cutoff: dt.datetime | None) -> dict[str, Any]:
+        return {
+            "window_start": _iso_ms(cutoff) if cutoff else None,
+            "truncated": False,
+            "peak": 0,
+            "peak_at": None,
+            "p50": 0,
+            "p95": 0,
+            "mean": 0.0,
+            "busy_pct": 0.0,
+            "saturated_pct": 0.0,
+            "utilization_pct": 0.0 if relays_total else None,
+            "spare_at_peak": relays_total,
+            "peak_hives": 0,
+            "mean_hives": 0.0,
+            "tasks": 0,
+        }
+
+    if not clean:
+        return {
+            "coverage_start": None,
+            "coverage_end": _iso_ms(now),
+            "bucket_seconds": 900,
+            "series": [],
+            "windows": {key: empty_window(cutoff) for key, cutoff in cutoffs.items()},
+            "current": current,
+        }
+
+    coverage_start = min(start for start, _, _ in clean)
+
+    # Sweep line: segment = span with constant concurrency. Ends sort before
+    # starts at the same instant so back-to-back tasks never overlap.
+    events: list[tuple[dt.datetime, int, int, str]] = []
+    for start, end, hub in clean:
+        events.append((end, 0, -1, hub))
+        events.append((start, 1, 1, hub))
+    events.sort(key=lambda ev: (ev[0], ev[1]))
+
+    segments: list[tuple[dt.datetime, dt.datetime, int, int]] = []
+    conc = 0
+    hub_counts: Counter[str] = Counter()
+    prev: dt.datetime | None = None
+    idx = 0
+    while idx < len(events):
+        t = events[idx][0]
+        if prev is not None and t > prev:
+            segments.append((prev, t, conc, sum(1 for v in hub_counts.values() if v > 0)))
+        while idx < len(events) and events[idx][0] == t:
+            _, _, delta, hub = events[idx]
+            conc += delta
+            if hub:
+                hub_counts[hub] += delta
+            idx += 1
+        prev = t
+    if prev is not None and prev < now:
+        segments.append((prev, now, conc, sum(1 for v in hub_counts.values() if v > 0)))
+
+    def window_metrics(cutoff: dt.datetime | None) -> dict[str, Any]:
+        wstart = coverage_start if cutoff is None else max(cutoff, coverage_start)
+        total = max(0.0, (now - wstart).total_seconds())
+        dist: dict[int, float] = {}
+        weighted = hub_weighted = busy = saturated = 0.0
+        peak = 0
+        peak_hives = 0
+        peak_at: dt.datetime | None = None
+        for seg_start, seg_end, seg_conc, seg_hives in segments:
+            cs = max(seg_start, wstart)
+            ce = min(seg_end, now)
+            if ce <= cs:
+                continue
+            dur = (ce - cs).total_seconds()
+            dist[seg_conc] = dist.get(seg_conc, 0.0) + dur
+            weighted += seg_conc * dur
+            hub_weighted += seg_hives * dur
+            if seg_conc > 0:
+                busy += dur
+            if relays_total and seg_conc >= relays_total:
+                saturated += dur
+            if seg_conc > peak:
+                peak = seg_conc
+                peak_at = cs
+            peak_hives = max(peak_hives, seg_hives)
+
+        def pct(p: float) -> int:
+            if total <= 0:
+                return 0
+            acc = 0.0
+            for value in sorted(dist):
+                acc += dist[value]
+                if acc >= (p / 100.0) * total:
+                    return value
+            return peak
+
+        mean = weighted / total if total else 0.0
+        return {
+            "window_start": _iso_ms(wstart),
+            "truncated": cutoff is not None and coverage_start > cutoff,
+            "peak": peak,
+            "peak_at": _iso_ms(peak_at) if peak_at else None,
+            "p50": pct(50),
+            "p95": pct(95),
+            "mean": round(mean, 2),
+            "busy_pct": round(busy / total * 100, 1) if total else 0.0,
+            "saturated_pct": round(saturated / total * 100, 1) if total else 0.0,
+            "utilization_pct": round(mean / relays_total * 100, 1) if relays_total else None,
+            "spare_at_peak": relays_total - peak,
+            "peak_hives": peak_hives,
+            "mean_hives": round(hub_weighted / total, 2) if total else 0.0,
+            "tasks": sum(1 for s, e, _ in clean if s < now and e > wstart),
+        }
+
+    span = (now - coverage_start).total_seconds()
+    bucket_seconds = 604800
+    for width in (900, 3600, 21600, 86400, 604800):
+        if span / width <= 160:
+            bucket_seconds = width
+            break
+
+    series: list[dict[str, Any]] = []
+    bucket_epoch = int(coverage_start.timestamp()) // bucket_seconds * bucket_seconds
+    while bucket_epoch < now.timestamp():
+        bucket_start = dt.datetime.fromtimestamp(bucket_epoch, tz=dt.timezone.utc)
+        bucket_end = bucket_start + dt.timedelta(seconds=bucket_seconds)
+        bucket_peak = 0
+        bucket_weighted = 0.0
+        bucket_dur = 0.0
+        for seg_start, seg_end, seg_conc, _seg_hives in segments:
+            if seg_end <= bucket_start:
+                continue
+            if seg_start >= bucket_end:
+                break
+            cs = max(seg_start, bucket_start)
+            ce = min(seg_end, bucket_end)
+            if ce <= cs:
+                continue
+            dur = (ce - cs).total_seconds()
+            bucket_weighted += seg_conc * dur
+            bucket_dur += dur
+            bucket_peak = max(bucket_peak, seg_conc)
+        if bucket_dur > 0:
+            series.append(
+                {
+                    "t": _iso_ms(bucket_start),
+                    "peak": bucket_peak,
+                    "avg": round(bucket_weighted / bucket_dur, 1),
+                }
+            )
+        bucket_epoch += bucket_seconds
+
+    return {
+        "coverage_start": _iso_ms(coverage_start),
+        "coverage_end": _iso_ms(now),
+        "bucket_seconds": bucket_seconds,
+        "series": series,
+        "windows": {key: window_metrics(cutoff) for key, cutoff in cutoffs.items()},
+        "current": current,
+    }
+
+
 def _iso_ms(value: dt.datetime) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
@@ -794,7 +998,6 @@ _CACHED_TOKENS_SQL = (
     "COALESCE(json_extract(tokens, '$.cached_tokens'), "
     "json_extract(tokens, '$.cache_read_input_tokens'), 0)"
 )
-
 
 def query_llm_windows(con: sqlite3.Connection, now: dt.datetime) -> dict[str, dict[str, Any]]:
     """All usage windows in one conditional-sum pass over usageHistory."""
@@ -1534,6 +1737,7 @@ class Collector:
 
         # Aggregate recent tasks + resolve upstream model(s) per task
         runs: list[dict[str, Any]] = []
+        concurrency_intervals: list[tuple[dt.datetime, dt.datetime, str]] = []
         model_task_ok: Counter[str] = Counter()
         model_task_fail: Counter[str] = Counter()
         for raw in raw_relays:
@@ -1569,6 +1773,10 @@ class Collector:
                         model_task_fail[pm] += 1
                 hub_raw = str(d.get("hub") or "")
                 hub_host = hub_raw.split("//", 1)[-1].split("/", 1)[0] if hub_raw else ""
+                if started_dt and ended_dt:
+                    concurrency_intervals.append(
+                        (started_dt, ended_dt, registry_names.get(hub_host) or hub_host)
+                    )
                 runs.append(
                     {
                         "relay": raw["session"],
@@ -1634,9 +1842,35 @@ class Collector:
         all_recent_tasks = runs[:500]
         work_done = compute_work_done(runs, prs, ninerouter.get("llm_windows"))
 
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        for r in relays:
+            task = r.get("task") or {}
+            running_started = parse_iso_utc(task.get("started_at"))
+            if r.get("state") != "working" or not running_started:
+                continue
+            hub_label = ""
+            working_subs = [
+                s
+                for s in (r.get("subscriptions") or [])
+                if str(s.get("queue_state") or "") == "working"
+            ]
+            if len(working_subs) == 1:
+                sub_host = str(working_subs[0].get("hive") or "").split("//", 1)[-1].split("/", 1)[0]
+                hub_label = registry_names.get(sub_host) or sub_host
+            concurrency_intervals.append((running_started, now_dt, hub_label))
+        concurrency = compute_concurrency(
+            concurrency_intervals,
+            now=now_dt,
+            relays_total=len(relay_summaries),
+            working=counts.get("working", 0),
+            waiting=counts.get("waiting", 0),
+            idle=counts.get("idle", 0),
+            error=counts.get("error", 0),
+        )
+
         snapshot = {
             "title": self.config.dashboard_title,
-            "generated_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+            "generated_at": now_dt.isoformat().replace("+00:00", "Z"),
             "collect_ms": round((time.monotonic() - t0) * 1000),
             "poll_interval_seconds": self.config.poll_interval_seconds,
             "summary": {
@@ -1659,6 +1893,7 @@ class Collector:
                 "ninerouter_gateway": "ok" if ninerouter.get("healthy") else "down",
             },
             "work_done": work_done,
+            "concurrency": concurrency,
             "ninerouter": ninerouter,
             "relays": relay_summaries,
             "hives": hives,
