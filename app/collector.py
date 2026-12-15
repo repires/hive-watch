@@ -1890,17 +1890,26 @@ class Collector:
 
         if self._prs_error is not None:
             return self._prs, self._prs_error
-        # Events count against the unauthenticated core limit (60/h per IP);
-        # 5 minutes is fresh enough for comments and 5x cheaper than the PR poll.
-        if 300 > time.monotonic() - self._gh_comments_fetched_at:
+        # Events count against the unauthenticated core limit (60/h per IP).
+        # The feed is dominated by relay Create/Push events, so comment
+        # events usually sit beyond page 1: fetch up to 3 pages (300 events,
+        # the API max) every 10 minutes = 18 calls/h unauthenticated.
+        if 600 > time.monotonic() - self._gh_comments_fetched_at:
             return self._prs, self._prs_error
 
-        # Also fetch recent public GitHub comment/review events (1 lightweight call)
+        # Also fetch recent public GitHub comment/review events (up to 3 pages)
         try:
-            ev_url = f"https://api.github.com/users/{urllib.parse.quote(self.config.github_author)}/events/public?per_page=100"
-            ev_req = urllib.request.Request(ev_url, headers=headers)
-            with urllib.request.urlopen(ev_req, timeout=10) as r:
-                events = json.load(r)
+            events = []
+            for page in (1, 2, 3):
+                ev_url = f"https://api.github.com/users/{urllib.parse.quote(self.config.github_author)}/events/public?per_page=100&page={page}"
+                ev_req = urllib.request.Request(ev_url, headers=headers)
+                with urllib.request.urlopen(ev_req, timeout=10) as r:
+                    page_events = json.load(r)
+                if not page_events:
+                    break
+                events.extend(page_events)
+                if 100 > len(page_events):
+                    break
             comments: list[dict[str, Any]] = []
             seen_urls: set[str] = set()
             for ev in events or []:

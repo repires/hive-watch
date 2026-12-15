@@ -817,7 +817,36 @@ class TestFetchPrsRetries(unittest.TestCase):
         self.assertEqual(error, "GitHub API error: HTTPError 403")
         self.assertEqual(urlopen.call_count, 1)
 
-    def test_events_fetch_throttled_to_five_minutes(self) -> None:
+    def test_events_pagination_reaches_comment_events(self) -> None:
+        import json as json_mod
+
+        comment_ev = {
+            "type": "IssueCommentEvent",
+            "repo": {"name": "o/r"},
+            "created_at": "2026-12-14T00:05:00Z",
+            "payload": {
+                "issue": {"number": 7, "title": "t", "html_url": "https://github.com/o/r/issues/7"},
+                "comment": {"html_url": "https://github.com/o/r/issues/7#issuecomment-1"},
+            },
+        }
+        page1 = json_mod.dumps([{"type": "CreateEvent"}] * 100).encode()
+        page2 = json_mod.dumps([comment_ev]).encode()
+        collector = self._collector()
+        with patch(
+            "app.collector.urllib.request.urlopen",
+            side_effect=[
+                self._ok_response(b'{"items": []}'),
+                self._ok_response(page1),
+                self._ok_response(page2),
+            ],
+        ) as urlopen:
+            collector._fetch_prs()
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual(len(collector._gh_comments), 1)
+        self.assertEqual(collector._gh_comments[0]["number"], 7)
+        self.assertEqual(collector._gh_comments[0]["kind"], "issue_comment")
+
+    def test_events_fetch_throttled(self) -> None:
         collector = self._collector()
         with patch(
             "app.collector.urllib.request.urlopen",
