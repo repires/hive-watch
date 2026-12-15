@@ -60,6 +60,7 @@ class Config:
     testbed_repos: list[str] = field(default_factory=lambda: ["repires/hive-testbed"])
     bench_summary_path: str = "/bench/bench-summary.json"
     autoscale_state_path: str = "/autoscale/state.json"
+    hub_plan_path: str = "/autoscale/hub-plan.json"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -95,4 +96,5 @@ class Config:
             testbed_repos=_env_list("TESTBED_REPOS") if os.environ.get("TESTBED_REPOS") is not None else ["repires/hive-testbed"],
             bench_summary_path=os.environ.get("BENCH_SUMMARY_PATH", "/bench/bench-summary.json").strip(),
             autoscale_state_path=os.environ.get("AUTOSCALE_STATE_PATH", "/autoscale/state.json").strip(),
+            hub_plan_path=os.environ.get("HUB_PLAN_PATH", "/autoscale/hub-plan.json").strip(),
         )

@@ -1404,6 +1404,43 @@ def load_autoscale_state(path: str) -> dict[str, Any] | None:
     return out
 
 
+def load_hub_plan(path: str) -> dict[str, Any] | None:
+    """Hub plan written by scripts/hive/sync_hub_model_policy.py (no secrets)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "generated_at": raw.get("generated_at"),
+        "hosts": [str(h) for h in raw.get("hosts") or []],
+        "excluded": {str(k): str(v) for k, v in (raw.get("excluded") or {}).items()},
+    }
+
+
+def excluded_hub_rows(plan: dict[str, Any] | None, relays: list[dict[str, Any]], registry_names: dict[str, str]) -> list[dict[str, Any]]:
+    """Excluded hubs no relay subscribes to: every pinned model is disabled there."""
+    if not plan:
+        return []
+    subscribed = {
+        str(s.get("hive") or "").split("//", 1)[-1].split("/", 1)[0]
+        for r in relays for s in (r.get("subscriptions") or []) if s.get("hive")
+    }
+    pinned: dict[str, int] = {}
+    for r in relays:
+        for m in _relay_declared_models(r):
+            pinned[m] = pinned.get(m, 0) + 1
+    out = []
+    for host, reason in sorted((plan.get("excluded") or {}).items()):
+        if host in subscribed:
+            continue
+        out.append({"host": host, "name": registry_names.get(host) or host, "reason": reason,
+                    "pins": [{"model": m, "pinned": n} for m, n in sorted(pinned.items())]})
+    return out
+
+
 def compute_pr_kpi(
     hub_runs: list[dict[str, Any]],
     roll_windows: list,
@@ -3184,6 +3221,7 @@ class Collector:
                 "pin_active": pin["active"] if pin else [],
                 "pin_disabled": pin["disabled"] if pin else [],
                 "pin_connected": pin["connected"] if pin else 0,
+                "pin_reason": ((hub_plan or {}).get("excluded") or {}).get(host) if pin and pin["state"] == "disabled" else None,
                 "name": registry_names.get(host) or host,
                 "allow_models": list(pol.get("allow_models") or []) if pol else [],
                 "reject_unknown_models": bool(pol and pol.get("reject_unknown_models")),
@@ -3193,7 +3231,10 @@ class Collector:
                 "eligible": _model_allowed_by_policy(str(row.get("model") or ""), pol),
             }
 
+        hub_plan = load_hub_plan(self.config.hub_plan_path) if self.config.hub_plan_path else None
         model_floor = {
+            "excluded_hubs": excluded_hub_rows(hub_plan, relays, registry_names),
+            "plan_generated_at": (hub_plan or {}).get("generated_at"),
             "models": declared_models,
             "hubs_ok": self._eff_ok,
             "hubs_total": self._eff_total,

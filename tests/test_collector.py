@@ -24,6 +24,7 @@ from app.collector import (
     compute_concurrency,
     compute_pin_status,
     compute_pr_kpi,
+    excluded_hub_rows,
     load_autoscale_state,
     load_bench_summary,
     split_testbed_runs,
@@ -649,7 +650,7 @@ class TestUsageIndexAndSnapshotShape(unittest.TestCase):
         self.assertEqual(snap["sources"]["hub_auth"], "unknown")
         self.assertEqual(snap["hub_auth"], {"checked": False, "revoked": [], "omitted": []})
         self.assertEqual(set(snap["pr_kpi"]), {"24h", "7d"})
-        self.assertEqual(set(snap["model_floor"]), {"models", "hubs_ok", "hubs_total", "hubs"})
+        self.assertEqual(set(snap["model_floor"]), {"models", "hubs_ok", "hubs_total", "hubs", "excluded_hubs", "plan_generated_at"})
         self.assertEqual(snap["model_floor"]["models"], ["9router/hive-free"])
         self.assertEqual(set(snap["quality"]["windows"]), {"today", "24h", "7d", "30d", "60d", "all"})
         self.assertEqual(snap["quality"]["windows"]["all"]["runs"], 2)
@@ -1657,3 +1658,19 @@ class TestAutoscaleState(unittest.TestCase):
         self.assertEqual(len(out["samples"]), 24)
         self.assertEqual(out["parked"], ["hive-omp-relay-17"])
         self.assertIsNone(load_autoscale_state("/nonexistent.json"))
+
+
+class TestExcludedHubRows(unittest.TestCase):
+    def test_unsubscribed_excluded_hub_lists_all_pins_disabled(self) -> None:
+        relays = [
+            {"name": "r1", "model": "m-a", "model_rotation": [], "subscriptions": [{"hive": "https://h1", "readiness": "connected"}]},
+            {"name": "r2", "model": "m-b", "model_rotation": [], "subscriptions": [{"hive": "https://h1", "readiness": "connected"}]},
+            {"name": "r3", "model": "m-b", "model_rotation": [], "subscriptions": []},
+        ]
+        plan = {"hosts": ["h1", "x.example"], "excluded": {"x.example": "excluded (operator list)", "h1": "revoked registration token"}}
+        rows = excluded_hub_rows(plan, relays, {"x.example": "Hive Commons"})
+        self.assertEqual(len(rows), 1)  # h1 still has subscribers, so it stays in the main table
+        r = rows[0]
+        self.assertEqual((r["host"], r["name"], r["reason"]), ("x.example", "Hive Commons", "excluded (operator list)"))
+        self.assertEqual(r["pins"], [{"model": "m-a", "pinned": 1}, {"model": "m-b", "pinned": 2}])
+        self.assertEqual(excluded_hub_rows(None, relays, {}), [])

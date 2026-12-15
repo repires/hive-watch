@@ -1383,7 +1383,7 @@
         const relays = r.pin_pinned ? (off ? ` · 0/${r.pin_pinned} relays` : ` · ${(r.pin_active || []).length}/${r.pin_pinned} relays, ${r.pin_connected || 0} connected`) : "";
         const relayTitle = (r.pin_active || []).length ? "; active: " + r.pin_active.join(", ") : "";
         const offTitle = (r.pin_disabled || []).length ? "; disabled: " + r.pin_disabled.join(", ") : "";
-        return el("span", { class: off ? "pill pill-muted" : cls, style: off ? "text-decoration:line-through;opacity:.75" : "", title: r.model + " — " + (off ? "DISABLED on this hub (no relay pinned to it subscribes here)" : "active on this hub") + "; rank: " + r.status + (blocked ? "; hub allowlist rejects this model when strict (relay must not connect here)" : "") + relayTitle + offTitle }, short + " " + sym + elig + relays);
+        return el("span", { class: off ? "pill pill-muted" : cls, style: off ? "text-decoration:line-through;opacity:.75" : "", title: r.model + " — " + (off ? "DISABLED on this hub (" + (r.pin_reason || "no relay pinned to it subscribes here") + ")" : "active on this hub") + "; rank: " + r.status + (blocked ? "; hub allowlist rejects this model when strict (relay must not connect here)" : "") + relayTitle + offTitle }, short + " " + sym + elig + relays);
       };
       const pinGroups = (pins) => {
         const on = pins.filter((r) => r.pin_state !== "disabled");
@@ -1407,6 +1407,15 @@
         el("td", {}, h2.name),
         el("td", {}, policyCell(h2), (h2.accepted || []).length ? el("div", { class: "meta-text", style: "font-size:11px" }, "ranked here: " + h2.accepted.join(", ")) : null),
         el("td", {}, ...pinGroups(h2.pins))));
+      for (const xh of (mf2.excluded_hubs || [])) {
+        const chips = (xh.pins || []).map((p) => el("span", { class: "pill pill-muted", style: "text-decoration:line-through;opacity:.75", title: p.model + " — DISABLED on this hub (" + xh.reason + ")" }, String(p.model || "").replace(/^9router\//, "") + ` · 0/${p.pinned} relays`));
+        pinsRows.push(el("tr", {},
+          el("td", {}, xh.name || xh.host),
+          el("td", {}, el("span", { class: "pill pill-red" }, "not connected"), el("div", { class: "meta-text", style: "font-size:11px" }, xh.reason)),
+          el("td", {},
+            el("div", {}, el("strong", { class: "meta-text" }, "Active (0): "), el("span", { class: "meta-text" }, "none")),
+            el("div", { style: "margin-top:4px" }, el("strong", { class: "meta-text" }, `Disabled (${chips.length}): `), ...chips))));
+      }
       breakdown.appendChild(el("div", {},
         el("h3", {}, "Our pinned models vs what each connected hive ranks/accepts"),
         el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Pinned models versus hub accepted models" },
@@ -1417,7 +1426,7 @@
               el("th", { scope: "col" }, "Our pins on this hub"))),
             el("tbody", {}, ...pinsRows)))));
       const omittedHubs = ((snap.hub_auth || {}).omitted) || [];
-      if (omittedHubs.length) breakdown.appendChild(el("p", { class: "meta-text" }, "Every pin disabled (hub dropped from all relays by the sync script): " + omittedHubs.map((h) => h.name || h.host).join(", ") + "."));
+      if (omittedHubs.length && !(mf2.excluded_hubs || []).length) breakdown.appendChild(el("p", { class: "meta-text" }, "Every pin disabled (hub dropped from all relays by the sync script): " + omittedHubs.map((h) => h.name || h.host).join(", ") + "."));
       breakdown.appendChild(el("p", { class: "meta-text" }, "Active = at least one relay pinned to the model subscribes to this hub (counts: active/pinned relays, connected now); Disabled = no relay pinned to it subscribes here (the sync script dropped the hub for that model, or readiness is disabled). Hub policy comes from each hive’s settings (GET /api/contribute/fleet policy: allow_models + reject_unknown_models). Strict = the hub rejects non-matching declared models at connect, so relays pinned to a blocked model must not connect there (sync script disables those hubs per relay). Ranked/insufficient/absent is the separate effectiveness ranking. Hubs without a published policy show “policy unknown” and are never treated as blocked."));
     }
     const covStart = q.coverage_start ? fmtBucket(q.coverage_start, true) : "—";
