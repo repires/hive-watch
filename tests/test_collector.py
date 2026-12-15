@@ -11,6 +11,7 @@ from unittest.mock import patch
 from app.collector import (
     Collector,
     _apply_last_known_hive_stats,
+    _find_token_rejections,
     _match_effective_model,
     aggregate_hives,
     attribute_pr_models,
@@ -630,9 +631,11 @@ class TestUsageIndexAndSnapshotShape(unittest.TestCase):
         ):
             snap = collector.refresh_now(force_prs=True)
 
-        self.assertEqual(set(snap["sources"]), {"docker_relays", "hive_registry", "github_prs", "ninerouter_db", "ninerouter_gateway", "hub_runs", "effective_models"})
+        self.assertEqual(set(snap["sources"]), {"docker_relays", "hive_registry", "github_prs", "ninerouter_db", "ninerouter_gateway", "hub_runs", "effective_models", "hub_auth"})
         self.assertEqual(snap["sources"]["hub_runs"], "skipped")
         self.assertEqual(snap["sources"]["effective_models"], "skipped")
+        self.assertEqual(snap["sources"]["hub_auth"], "unknown")
+        self.assertEqual(snap["hub_auth"], {"checked": False, "revoked": []})
         self.assertEqual(set(snap["model_floor"]), {"models", "hubs_ok", "hubs_total", "hubs"})
         self.assertEqual(snap["model_floor"]["models"], ["9router/hive-free"])
         self.assertEqual(set(snap["quality"]["windows"]), {"today", "24h", "7d", "30d", "60d", "all"})
@@ -1324,6 +1327,24 @@ class TestEffectiveModels(unittest.TestCase):
             rows2 = collector._fetch_effective_models(["https://school.example"], ["anthropic/claude-opus-5.5"])
             self.assertEqual(rows2[0]["status"], "ranked")
             self.assertEqual(urlopen.call_count, 2)
+
+
+class TestTokenRejections(unittest.TestCase):
+    def test_find_token_rejections_counts_per_hub(self) -> None:
+        samples = {
+            "relay-a": (
+                "Authentication with wss://hosted-kubestellar-hive-ojv6.hive.hivecommons.dev/api/contribute/ws failed: Invalid registration token\n"
+                "Connected to wss://school.tunaos.org/contribute\n"
+                "Authentication with wss://hosted-kubestellar-hive-ojv6.hive.hivecommons.dev/api/contribute/ws failed: Invalid registration token\n"
+            ),
+            "relay-b": "no auth errors here\n",
+        }
+        found = _find_token_rejections(samples)
+        self.assertEqual(found, {"hosted-kubestellar-hive-ojv6.hive.hivecommons.dev": 2})
+
+    def test_find_token_rejections_empty(self) -> None:
+        self.assertEqual(_find_token_rejections({}), {})
+        self.assertEqual(_find_token_rejections({"r": "clean logs"}), {})
 
 
 if __name__ == "__main__":

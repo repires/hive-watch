@@ -312,7 +312,7 @@
     const row = $("sources-row");
     if (!row || !snap.sources) return;
     row.replaceChildren();
-    const labels = { docker_relays: "Relays (Docker)", hive_registry: "Hive registry", github_prs: "GitHub PRs", ninerouter_db: "9Router DB", ninerouter_gateway: "Gateway" };
+    const labels = { docker_relays: "Relays (Docker)", hive_registry: "Hive registry", github_prs: "GitHub PRs", ninerouter_db: "9Router DB", ninerouter_gateway: "Gateway", hub_auth: "Hub auth" };
     for (const [key, label] of Object.entries(labels)) {
       const st = (snap.sources || {})[key] || "unknown";
       const tone = st === "ok" ? "green" : st === "skipped" ? "muted" : st === "error" || st === "down" ? "red" : "amber";
@@ -916,6 +916,7 @@
   }
 
   function renderHives(snap) {
+    const revokedHosts = new Set((((snap.hub_auth || {}).revoked) || []).map((r) => r.host));
     const queueTotals = {};
     for (const h of snap.hives || []) {
       for (const q of h.queues || []) queueTotals[q.state] = (queueTotals[q.state] || 0) + q.count;
@@ -937,6 +938,9 @@
       );
       for (const [k, v] of Object.entries(h.issues || {})) {
         linkWrap.appendChild(el("span", { class: "pill pill-red" }, `${k}×${v}`));
+      }
+      if (revokedHosts.has(h.host)) {
+        linkWrap.appendChild(el("span", { class: "pill pill-red", title: "Registration token rejected by this hub (see relay logs)" }, "token rejected"));
       }
       const qWrap = el("div", { style: "display:flex;gap:4px;flex-wrap:wrap" });
         for (const q of (h.queues || []).slice(0, 3)) {
@@ -969,6 +973,11 @@
     const badHives = (snap.hives || []).filter((h) => !h.healthy);
     if (badHives.length) {
       items.push({ tone: "amber", text: `${badHives.length} hive(s) not fully connected`, action: () => setTab("fleet") });
+    }
+    const revokedAuth = ((snap.hub_auth || {}).revoked) || [];
+    if (revokedAuth.length) {
+      const names = revokedAuth.slice(0, 3).map((r) => r.name || r.host).join(", ");
+      items.push({ tone: "red", text: "Registration token rejected by " + revokedAuth.length + " hub(s): " + names + (revokedAuth.length > 3 ? " +" + (revokedAuth.length - 3) + " more" : "") + " — relays cannot authenticate there (revoked?); re-register or contact the hub operator", action: () => setTab("fleet") });
     }
     if (!nr.healthy) {
       items.push({ tone: "red", text: `9Router gateway unreachable (${nr.status || "unknown"})`, action: () => setTab("models") });
@@ -1803,7 +1812,7 @@
     if (!snap) return;
     const activeKey = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fkey : null;
     memo("kpis", [snap.summary, snap.ninerouter, snap.work_done, snap.prs, snap.tasks, snap.generated_at, state.window], () => renderKPIs(snap));
-    memo("attention", [snap.summary, snap.relays, snap.hives, snap.prs, snap.ninerouter, snap.work_done, snap.quality, snap.model_floor, snap.generated_at], () => renderAttention(snap));
+    memo("attention", [snap.summary, snap.relays, snap.hives, snap.prs, snap.ninerouter, snap.work_done, snap.quality, snap.model_floor, snap.hub_auth, snap.generated_at], () => renderAttention(snap));
     memo("spark", [snap.tasks, state.window], () => renderSpark(snap));
     memo("concurrency", [snap.concurrency, state.window], () => renderConcurrency(snap));
     memo("recentFailures", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentFailures(snap));
@@ -1818,7 +1827,7 @@
     memo("models", [snap.ninerouter, state.modelSearch, state.modelSort, state.window], () => render9Router(snap));
     memo("relays", [snap.relays, state.relayFilter, state.relaySearch], () => renderRelays(snap));
     memo("prs", [snap.prs, state.prFilter, state.window], () => renderPRs(snap));
-    memo("hives", [snap.hives], () => renderHives(snap));
+    memo("hives", [snap.hives, snap.hub_auth], () => renderHives(snap));
     memo("detailed", [snap.tasks, snap.prs, snap.github_comments, state.window, state.taskFilter, state.taskSearch, state.taskView, [...state.newTaskKeys].sort().join(",")], () => renderDetailedTasks(snap));
     if (activeKey && document.activeElement === document.body) {
       for (const cand of document.querySelectorAll(`[data-fkey="${CSS.escape(activeKey)}"]`)) {

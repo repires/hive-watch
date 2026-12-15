@@ -1736,6 +1736,19 @@ def _match_effective_model(payload: dict[str, Any], declared: str) -> dict[str, 
     return None
 
 
+def _find_token_rejections(log_samples: dict[str, str]) -> dict[str, int]:
+    """Count per-hub invalid-registration-token lines in relay log samples."""
+    counts: dict[str, int] = {}
+    for text in log_samples.values():
+        for line in str(text).splitlines():
+            if "Invalid registration token" not in line:
+                continue
+            m = re.search(r"wss://([^/\s]+)/", line)
+            if m:
+                counts[m.group(1)] = counts.get(m.group(1), 0) + 1
+    return counts
+
+
 class Collector:
     """Thread-safe background collector with in-memory snapshot caching."""
 
@@ -1758,6 +1771,8 @@ class Collector:
         self._eff_next_attempt_at: float = 0.0
         self._eff_ok: int = 0
         self._eff_total: int = 0
+        self._hub_auth_at: float = 0.0
+        self._hub_auth_revoked: list[dict[str, Any]] = []
         self._last_refresh: float = 0.0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -2299,6 +2314,49 @@ class Collector:
             sys.stderr.flush()
         return runs
 
+    def _check_hub_auth(
+        self, relay_names: list[str], unhealthy_hosts: list[str]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Detect per-hub registration-token rejection from relay logs.
+
+        Deterministic evidence only: docker log lines pairing a hub wss URL
+        with Invalid registration token. Throttled to 2 minutes and only run
+        when some hub is unhealthy; samples up to 3 relays.
+        """
+        if not unhealthy_hosts:
+            return [], False
+        now_mono = time.monotonic()
+        if self._hub_auth_at and 120 > now_mono - self._hub_auth_at:
+            return list(self._hub_auth_revoked), True
+        samples: dict[str, str] = {}
+        picks: list[str] = []
+        if relay_names:
+            picks = [relay_names[0]]
+            if len(relay_names) > 2:
+                picks.append(relay_names[len(relay_names) // 2])
+            if len(relay_names) > 1:
+                picks.append(relay_names[-1])
+        for name in picks:
+            try:
+                proc = subprocess.run(
+                    ["docker", "logs", "--tail", "300", name],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                samples[name] = (proc.stdout or "") + (proc.stderr or "")
+            except Exception:
+                continue
+        found = _find_token_rejections(samples)
+        revoked = [
+            {"host": host, "samples": found[host]}
+            for host in unhealthy_hosts
+            if host in found
+        ]
+        self._hub_auth_revoked = revoked
+        self._hub_auth_at = now_mono
+        return revoked, True
+
     def _fetch_effective_models(
         self, hub_urls: list[str], declared_models: list[str]
     ) -> list[dict[str, Any]]:
@@ -2406,6 +2464,21 @@ class Collector:
         with self._lock:
             previous_hives = (self._snapshot or {}).get("hives")
         hives = _apply_last_known_hive_stats(hives, previous_hives)
+        unhealthy_hosts = [str(h.get("host") or "") for h in hives if not h.get("healthy")]
+        relay_names = [str(r.get("session") or "") for r in raw_relays if r.get("session")]
+        revoked_hubs, hub_auth_checked = self._check_hub_auth(relay_names, unhealthy_hosts)
+        hub_auth = {
+            "checked": hub_auth_checked,
+            "revoked": [
+                {
+                    "host": row["host"],
+                    "name": registry_names.get(row["host"]) or row["host"],
+                    "evidence": "invalid_registration_token",
+                    "samples": row["samples"],
+                }
+                for row in revoked_hubs
+            ],
+        }
 
         usage_rows = ninerouter.pop("_usage_rows", [])
         key_to_relay = ninerouter.pop("_key_to_relay", {})
@@ -2684,11 +2757,13 @@ class Collector:
                     if self._eff_ok
                     else "unavailable"
                 ),
+                "hub_auth": "error" if hub_auth["revoked"] else "ok" if hub_auth_checked else "unknown",
             },
             "work_done": work_done,
             "concurrency": concurrency,
             "quality": quality,
             "model_floor": model_floor,
+            "hub_auth": hub_auth,
             "ninerouter": ninerouter,
             "relays": relay_summaries,
             "hives": hives,
