@@ -116,11 +116,21 @@ def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return (max(0.0, c - h), min(1.0, c + h))
 
 
+INFRA_STATUSES = ("infra_error", "rate_limited")
+
+
 def summarize(rows: list[dict], min_n: int = 20) -> list[dict]:
     by: dict[str, list[dict]] = {}
+    excluded: dict[str, dict[str, int]] = {}
     for r in rows:
-        if r.get("mode") == "agent" and r.get("status") != "infra_error":
-            by.setdefault(r["model"], []).append(r)
+        if r.get("mode") != "agent":
+            continue
+        if r.get("status") in INFRA_STATUSES or (r.get("status") == "no_diff" and r.get("rate_limited")):
+            ex = excluded.setdefault(r["model"], {})
+            ex[r["status"]] = ex.get(r["status"], 0) + 1
+            by.setdefault(r["model"], [])
+            continue
+        by.setdefault(r["model"], []).append(r)
     out = []
     for m, rs in sorted(by.items()):
         n = len(rs)
@@ -131,9 +141,9 @@ def summarize(rows: list[dict], min_n: int = 20) -> list[dict]:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
         secs = sorted(r.get("agent_seconds") or 0 for r in rs)
         out.append({"model": m, "attempts": n, "resolved": k, "rate": None if n < min_n else round(100 * k / n, 1),
-                    "ci95": [round(100 * lo, 1), round(100 * hi, 1)], "insufficient": n < min_n,
+                    "ci95": [round(100 * lo, 1), round(100 * hi, 1)] if n else None, "insufficient": n < min_n,
                     "outcomes": counts, "median_agent_seconds": secs[len(secs) // 2] if secs else None,
-                    "tasks": len({r["task"] for r in rs})})
+                    "tasks": len({r["task"] for r in rs}), "excluded_infra": excluded.get(m, {})})
     return out
 
 

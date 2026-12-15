@@ -1327,7 +1327,7 @@ def split_testbed_runs(hub_runs: list[dict[str, Any]], testbed_repos: list[str])
     return prod, test
 
 
-BENCH_MODEL_FIELDS = ("model", "attempts", "resolved", "rate", "ci95", "insufficient", "outcomes", "median_agent_seconds", "tasks")
+BENCH_MODEL_FIELDS = ("model", "attempts", "resolved", "rate", "ci95", "insufficient", "outcomes", "median_agent_seconds", "tasks", "excluded_infra")
 
 
 def load_bench_summary(path: str) -> dict[str, Any] | None:

@@ -2079,13 +2079,14 @@
     const off = tb.offline;
     body.appendChild(el("h3", {}, "Offline benchmark — fail-to-pass on merged Hive v6 fixes"));
     if (off && (off.models || []).length) {
-      body.appendChild(el("p", { class: "meta-text" }, `${off.suite || "suite"} · ${off.tasks ?? "?"} validated tasks · hidden tests from the merged PR decide · generated ${String(off.generated_at || "").replace("T", " ").slice(0, 16)}Z`));
-      body.appendChild(table("Offline benchmark by model", ["Model", "Attempts", "Resolved", "Tasks", "Resolve rate", "95% interval"],
+      body.appendChild(el("p", { class: "meta-text" }, `${off.suite || "suite"} · ${off.tasks ?? "?"} validated tasks · hidden tests from the merged PR decide · rate-limit and gateway errors are excluded, not scored · generated ${String(off.generated_at || "").replace("T", " ").slice(0, 16)}Z`));
+      body.appendChild(table("Offline benchmark by model", ["Model", "Attempts", "Resolved", "Tasks", "Excluded (infra)", "Resolve rate", "95% interval"],
         off.models.map((r) => el("tr", {},
           el("td", { class: "mono" }, String(r.model || "").replace(/^9router\//, "")),
           el("td", { class: "num mono" }, String(r.attempts ?? 0)),
           el("td", { class: "num mono" }, String(r.resolved ?? 0)),
           el("td", { class: "num mono" }, String(r.tasks ?? 0)),
+          el("td", { class: "num mono", title: Object.entries(r.excluded_infra || {}).map(([k, v]) => k + ": " + v).join(", ") || "none" }, String(Object.values(r.excluded_infra || {}).reduce((a, b) => a + b, 0))),
           el("td", {}, rateCell(r.rate, r.insufficient, r.attempts ?? 0)),
           el("td", { class: "mono" }, ci(r.ci95))))));
     } else {

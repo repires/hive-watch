@@ -80,6 +80,13 @@ export AGENT_SECS=$(( $(date +%s) - START ))
 # Grade only source edits: drop any test-file edits the agent made, then add the hidden tests.
 git diff -- . ':(exclude)*_test.go' >/out/agent.diff
 export DIFF_LINES=$(grep -cE '^[+-][^+-]' /out/agent.diff || true)
+# Provider quota/rate-limit exits are infrastructure, not the model: excluded from scoring.
+if [ "$RC" != 0 ] && [ "$RC" != 124 ] && grep -qE '\[429\]|Too Many Requests|Rate limit exceeded|free-models-per-day' /out/omp.log; then
+  result rate_limited "provider rate limit or quota ended the run (rc=$RC)"
+fi
+if [ "$RC" != 0 ] && [ "$RC" != 124 ] && grep -qE '\[404\]: 404 page not found|model.*not found' /out/omp.log; then
+  result infra_error "model id not served by the gateway (rc=$RC)"
+fi
 [ "$RC" = 124 ] && [ "$DIFF_LINES" = 0 ] && result timeout "agent hit ${AGENT_TIMEOUT}s with no diff"
 [ "$DIFF_LINES" = 0 ] && result no_diff "agent exited rc=$RC without changing source"
 git checkout -q -- $(git diff --name-only -- '*_test.go') 2>/dev/null
