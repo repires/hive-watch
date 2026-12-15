@@ -1536,10 +1536,17 @@
     metricsBox.appendChild(tile("Hives worked at once", String(win.peak_hives || 0), "avg " + Number(win.mean_hives || 0).toFixed(1)));
     metricsBox.appendChild(tile("Spare at peak", String(win.spare_at_peak), "of " + relaysTotal + " relays"));
     metricsBox.appendChild(tile("Fleet to cover peak", String(win.peak), "now " + relaysTotal + " · spare " + cur.open + " open"));
+    const as = snap.autoscale || null;
+    if (as && as.decision) {
+      const d = as.decision;
+      const pct = as.live ? Math.round((as.working || 0) * 100 / as.live) : 0;
+      metricsBox.appendChild(tile("Autoscaler", `${as.live ?? "?"} live · cap ${as.cap ?? "?"}`,
+        `${as.working ?? 0} working (${pct}%) · ${(as.parked || []).length} parked · next: ${d.action}${d.count ? " " + d.count : ""}${as.config && as.config.apply === false ? " (report only)" : ""}`));
+    }
     badge.textContent = win.peak + " peak";
     const covStart = conc.coverage_start ? fmtBucket(conc.coverage_start, true) : null;
     summaryEl.textContent = win.tasks ? (winLabel + " · " + win.tasks + " tasks" + (win.truncated && covStart ? " · history starts " + covStart : "")) : winLabel;
-    noteEl.textContent = "Fleet sizing: keep at least " + win.peak + " relays available to cover every moment in this window (" + win.p95 + " covered 95% of the time). " + (win.saturated_pct > 0 ? "The fleet was fully busy " + win.saturated_pct + "% of this window, so true demand may exceed the observed peak. " : "") + "Bars = peak concurrent in bucket, line = average, dashed red = current fleet (" + relaysTotal + "). Derived from task start/end times; older windows are limited to retained relay activity.";
+    noteEl.textContent = "Fleet sizing: keep at least " + win.peak + " relays available to cover every moment in this window (" + win.p95 + " covered 95% of the time). " + (win.saturated_pct > 0 ? "The fleet was fully busy " + win.saturated_pct + "% of this window, so true demand may exceed the observed peak. " : "") + "Bars = peak concurrent in bucket, line = average, dashed red = current fleet (" + relaysTotal + "). Derived from task start/end times; older windows are limited to retained relay activity." + (as && as.decision ? " Autoscaler (production relays, testbed excluded): adds relays when 90%+ are working on 2 consecutive 5-min samples (max 50 containers in total), parks idle relays when the 2-hour peak is at most half of live (floor " + ((as.config || {}).min_live ?? "?") + "). Last decision: " + as.decision.reason + (as.updated_at ? " (" + fmtBucket(as.updated_at, true) + ")" : "") + "." + ((as.actions || []).length ? " Last action: " + as.actions[as.actions.length - 1].done.join(", ") + "." : "") : "");
     const genMs = Date.parse(snap.generated_at) || Date.now();
     let wstart = null;
     if (state.window === "today") {
@@ -2086,7 +2093,7 @@
     memo("prkpi", [snap.pr_kpi], () => renderPrKpi(snap));
     memo("attention", [snap.summary, snap.relays, snap.hives, snap.prs, snap.ninerouter, snap.work_done, snap.quality, snap.model_floor, snap.hub_auth, snap.generated_at], () => renderAttention(snap));
     memo("spark", [snap.tasks, state.window], () => renderSpark(snap));
-    memo("concurrency", [snap.concurrency, state.window], () => renderConcurrency(snap));
+    memo("concurrency", [snap.concurrency, snap.autoscale, state.window], () => renderConcurrency(snap));
     memo("recentFailures", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentFailures(snap));
     memo("recentSuccesses", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentSuccesses(snap));
     memo("currentWorking", [snap.relays, snap.generated_at], () => renderCurrentWorking(snap));

@@ -59,6 +59,7 @@ class Config:
     push_token: str = ""
     testbed_repos: list[str] = field(default_factory=lambda: ["repires/hive-testbed"])
     bench_summary_path: str = "/bench/bench-summary.json"
+    autoscale_state_path: str = "/autoscale/state.json"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -93,4 +94,5 @@ class Config:
             push_token=os.environ.get("PUSH_TOKEN", "").strip(),
             testbed_repos=_env_list("TESTBED_REPOS") if os.environ.get("TESTBED_REPOS") is not None else ["repires/hive-testbed"],
             bench_summary_path=os.environ.get("BENCH_SUMMARY_PATH", "/bench/bench-summary.json").strip(),
+            autoscale_state_path=os.environ.get("AUTOSCALE_STATE_PATH", "/autoscale/state.json").strip(),
         )

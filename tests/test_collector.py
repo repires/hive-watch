@@ -24,6 +24,7 @@ from app.collector import (
     compute_concurrency,
     compute_pin_status,
     compute_pr_kpi,
+    load_autoscale_state,
     load_bench_summary,
     split_testbed_runs,
     wilson_ci,
@@ -1635,3 +1636,24 @@ class TestPinStatus(unittest.TestCase):
         st = compute_pin_status([r])
         self.assertEqual(st[("h1", "m-a")]["active"], ["r9"])
         self.assertEqual(st[("h1", "m-b")]["active"], ["r9"])
+
+
+class TestAutoscaleState(unittest.TestCase):
+    def test_allowlists_and_trims(self) -> None:
+        import json, os, tempfile
+        st = {"updated_at": "2026-12-15T20:00:00+00:00", "live": 17, "working": 5, "cap": 42, "testbed_live": 8,
+              "parked": ["hive-omp-relay-17"], "decision": {"action": "hold", "count": 0, "reason": "x"},
+              "config": {"min_live": 10, "max_total": 50, "apply": True}, "samples": [{"ts": "t", "live": 1, "working": 0}] * 40,
+              "actions": [{"ts": str(i), "action": "down", "reason": "r", "done": ["park x"]} for i in range(30)], "junk": 1}
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump(st, fh)
+        try:
+            out = load_autoscale_state(fh.name)
+        finally:
+            os.unlink(fh.name)
+        self.assertNotIn("junk", out)
+        self.assertEqual(len(out["actions"]), 10)
+        self.assertEqual(out["actions"][-1]["ts"], "29")
+        self.assertEqual(len(out["samples"]), 24)
+        self.assertEqual(out["parked"], ["hive-omp-relay-17"])
+        self.assertIsNone(load_autoscale_state("/nonexistent.json"))

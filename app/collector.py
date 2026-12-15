@@ -1386,6 +1386,24 @@ def compute_pin_status(relays: list[dict[str, Any]]) -> dict[tuple[str, str], di
     return out
 
 
+AUTOSCALE_FIELDS = ("updated_at", "live", "working", "cap", "testbed_live", "parked", "decision", "config")
+
+
+def load_autoscale_state(path: str) -> dict[str, Any] | None:
+    """Relay autoscaler state (scripts/hive/relay_autoscale.py), allowlisted and trimmed."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    out = {k: raw.get(k) for k in AUTOSCALE_FIELDS}
+    out["samples"] = [s for s in (raw.get("samples") or []) if isinstance(s, dict)][-24:]
+    out["actions"] = [a for a in (raw.get("actions") or []) if isinstance(a, dict)][-10:]
+    return out
+
+
 def compute_pr_kpi(
     hub_runs: list[dict[str, Any]],
     roll_windows: list,
@@ -3240,6 +3258,7 @@ class Collector:
             "model_floor": model_floor,
             "pr_kpi": pr_kpi,
             "testbed": testbed,
+            "autoscale": load_autoscale_state(self.config.autoscale_state_path) if self.config.autoscale_state_path else None,
             "hub_auth": hub_auth,
             "ninerouter": ninerouter,
             "relays": relay_summaries,
