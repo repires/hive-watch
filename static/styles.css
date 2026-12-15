@@ -1041,6 +1041,23 @@ html {
   border-radius: 999px;
 }
 
+.health-fill {
+  height: 100%;
+  border-radius: 999px;
+}
+
+.health-fill-good {
+  background: var(--green);
+}
+
+.health-fill-warn {
+  background: var(--amber);
+}
+
+.health-fill-bad {
+  background: var(--red);
+}
+
 .palette-list {
   max-block-size: 340px;
   margin-top: 10px;

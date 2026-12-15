@@ -571,6 +571,74 @@
       const bv = sk === "tokens" ? (b.tokens || 0) : sk === "cost" ? (b.cost || 0) : (b.req || 0);
       return state.modelSort.dir * (av - bv) || String(a.id).localeCompare(String(b.id));
     });
+    const renderModelHealth = () => {
+      const panel = document.querySelector('[data-panel="models"]');
+      if (!panel) return;
+      const prior = document.getElementById("h-model-health");
+      if (prior) prior.closest("section.card")?.remove();
+      const telById = new Map((tel.models || []).map((m) => [m.id, m]));
+      let data = usage.length
+        ? usage.map((u) => {
+            const t = telById.get(u.id) || {};
+            return {
+              id: u.id,
+              provider: u.provider,
+              ok: u.requests_1h || 0,
+              failed: u.failed_attempts_1h ?? t.failed_attempts ?? 0,
+              final: u.final_failures_1h ?? t.final_failures ?? 0,
+              rate: u.success_rate_1h === undefined || u.success_rate_1h === null ? null : u.success_rate_1h,
+              codes: u.error_codes_1h ?? t.error_codes ?? {},
+            };
+          })
+        : (tel.models || []).map((m) => ({
+            id: m.id,
+            provider: m.provider,
+            ok: m.succeeded || 0,
+            failed: m.failed_attempts || 0,
+            final: m.final_failures || 0,
+            rate: null,
+            codes: m.error_codes || {},
+          }));
+      if (mq) data = data.filter((d) => `${d.id} ${d.provider}`.toLowerCase().includes(mq));
+      data.sort((a, b) => (b.failed - a.failed) || ((a.rate ?? 101) - (b.rate ?? 101)) || a.id.localeCompare(b.id));
+      const healthRows = data.map((d) => {
+        const codes = Object.entries(d.codes || {}).sort((x, y) => y[1] - x[1]).slice(0, 2).map(([c, n]) => `${c}x${n}`).join(", ") || "-";
+        const band = d.rate === null ? null : d.rate >= 75 ? "good" : d.rate >= 50 ? "warn" : "bad";
+        const shortName = d.id.includes("/") ? d.id.slice(d.id.indexOf("/") + 1) : d.id;
+        return el("tr", {},
+          el("td", { class: "mono", style: "font-size:12px", title: d.id }, shortName),
+          el("td", { class: "num mono" }, formatCompact(d.ok)),
+          el("td", { class: "num mono", style: d.failed ? "color:var(--red);font-weight:600" : "" }, formatCompact(d.failed)),
+          el("td", { class: "num mono" }, formatCompact(d.final)),
+          el("td", {},
+            el("div", { style: "display:flex;align-items:center;gap:6px" },
+              band ? el("div", { class: "share-bar", "aria-hidden": "true" }, el("div", { class: `health-fill health-fill-${band}`, style: `width:${d.rate}%` })) : null,
+              el("span", { class: "mono" }, d.rate === null ? "-" : `${d.rate}%`))),
+          el("td", { class: "mono", style: "font-size:12px" }, codes));
+      });
+      if (!healthRows.length) {
+        healthRows.push(el("tr", {}, el("td", { colspan: 6, class: "empty-cell" }, "No model health data yet")));
+      }
+      const card = el("section", { class: "card", "aria-labelledby": "h-model-health" },
+        el("div", { class: "card-header" },
+          el("div", { class: "card-title-group" },
+            el("h2", { id: "h-model-health" }, "Model success / failure"),
+            el("span", { class: "meta-text" }, `Last hour (${nr.log_window || "1h"} log window; OK from usage DB)`))),
+        el("p", { class: "meta-text" }, "Failed attempts = upstream errors in 9Router logs (the combo then fails over to the next account/model). Final failures = requests that still failed after all failover. Attempt success = OK / (OK + failed attempts). Green 75%+ - Amber 50-74% - Red under 50%."),
+        el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-labelledby": "h-model-health" },
+          el("table", { class: "data-table" },
+            el("caption", { class: "visually-hidden" }, "Per-model success and failure over the last hour, from the 9Router usage database and logs"),
+            el("thead", {}, el("tr", {},
+              el("th", { scope: "col" }, "Model"),
+              el("th", { scope: "col", class: "num" }, "OK 1h"),
+              el("th", { scope: "col", class: "num" }, "Failed attempts"),
+              el("th", { scope: "col", class: "num" }, "Final failures"),
+              el("th", { scope: "col" }, "Attempt success"),
+              el("th", { scope: "col" }, "Top errors"))),
+            el("tbody", {}, ...healthRows))));
+      panel.appendChild(card);
+    };
+    renderModelHealth();
     if (!rows.length) {
       tbody.appendChild(el("tr", {}, el("td", { colspan: 9, class: "empty-cell" }, mq ? "No models match search" : "No model usage yet")));
       return;
@@ -612,6 +680,7 @@
         )
       );
     }
+    renderModelHealth();
   }
 
   function openRelayDialog(relay, openerFkey = `relay:${relay.name}`) {

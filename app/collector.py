@@ -8,8 +8,10 @@ import json
 import re
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter, OrderedDict
@@ -169,6 +171,7 @@ def parse_9router_logs(log_text: str, configured_models: list[str] | None = None
     """Parse 9Router container logs into per-model success/failover/error metrics."""
     ok_counts: Counter[str] = Counter()
     fail_counts: Counter[str] = Counter()
+    final_fail_counts: Counter[str] = Counter()
     http_errors: Counter[tuple[str, str]] = Counter()
     headroom_errors = 0
     headroom_calls = 0
@@ -201,17 +204,33 @@ def parse_9router_logs(log_text: str, configured_models: list[str] | None = None
         m_err = re.search(r"ERROR (\d+) · (\S+)", line)
         if m_err:
             http_errors[(m_err.group(2), m_err.group(1))] += 1
+        m_final = re.search(r"\[CHAT\] \[(\S+)\] \[(\d+)\]", line)
+        if m_final:
+            final_fail_counts[m_final.group(1)] += 1
         m_done = re.search(r"DONE (\d+)ms", line)
         if m_done:
             latencies.append(int(m_done.group(1)))
 
     # When the active combo model list is known, restrict telemetry to active combo models
     # so removed/deprecated models from older log lines do not pollute the dashboard.
+    failed_by_model: Counter[str] = Counter()
+    codes_by_model: dict[str, dict[str, int]] = {}
+    for (model, code), cnt in http_errors.items():
+        failed_by_model[model] += cnt
+        codes_by_model.setdefault(model, {})[code] = cnt
+
     active_set = set(configured_models) if configured_models else None
     if active_set is not None:
         all_models = list(OrderedDict.fromkeys(configured_models))
     else:
-        all_models = list(OrderedDict.fromkeys(list(ok_counts.keys()) + list(fail_counts.keys())))
+        all_models = list(
+            OrderedDict.fromkeys(
+                list(ok_counts.keys())
+                + list(fail_counts.keys())
+                + list(failed_by_model.keys())
+                + list(final_fail_counts.keys())
+            )
+        )
     model_rows = []
     for model in all_models:
         ok = ok_counts.get(model, 0)
@@ -228,6 +247,11 @@ def parse_9router_logs(log_text: str, configured_models: list[str] | None = None
                 "failed": fail,
                 "total": total,
                 "success_rate": rate,
+                "failed_attempts": failed_by_model.get(model, 0),
+                "final_failures": final_fail_counts.get(model, 0),
+                "error_codes": dict(
+                    sorted(codes_by_model.get(model, {}).items(), key=lambda kv: -kv[1])
+                ),
             }
         )
     model_rows.sort(key=lambda r: (-r["succeeded"], -r["failed"], r["id"]))
@@ -245,6 +269,8 @@ def parse_9router_logs(log_text: str, configured_models: list[str] | None = None
     return {
         "succeeded": total_ok,
         "failed_over": total_fail,
+        "failed_attempts": sum(r["failed_attempts"] for r in model_rows),
+        "final_failures": sum(r["final_failures"] for r in model_rows),
         "success_rate": round((total_ok / total_attempts) * 100, 1) if total_attempts else None,
         "avg_latency_ms": avg_latency_ms,
         "headroom_errors": headroom_errors,
@@ -385,6 +411,36 @@ def aggregate_hives(relays: list[dict[str, Any]], registry_names: dict[str, str]
             }
         )
     return result
+
+
+def _apply_last_known_hive_stats(
+    hives: list[dict[str, Any]], previous_hives: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """Keep last-known connected/queue stats through a total discovery flap.
+
+    When every relay reports a hive as discovery-unavailable (connected
+    drops to 0 — e.g. the hub restarts for an upgrade and ingress returns
+    503 for a few minutes), preserve the previous connected count, queues,
+    and actionable_items instead of zeroing them, while keeping the new
+    issues and healthy=False so the outage stays visible. Clears itself:
+    as soon as any relay reconnects the fresh counts are used as-is, and
+    a hive no relay subscribes to disappears from the aggregate entirely.
+    """
+    if not previous_hives:
+        return hives
+    previous_by_host = {h.get("host"): h for h in previous_hives}
+    for hive in hives:
+        if hive.get("connected", 0) > 0 or hive.get("total", 0) == 0:
+            continue
+        previous = previous_by_host.get(hive.get("host"))
+        if not previous or not previous.get("connected"):
+            continue
+        hive["connected"] = previous["connected"]
+        hive["queues"] = list(previous.get("queues") or hive["queues"])
+        if previous.get("actionable_items") is not None:
+            hive["actionable_items"] = previous["actionable_items"]
+        hive["healthy"] = False
+    return hives
 
 
 def resolve_task_github_status(task: dict[str, Any], prs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -872,6 +928,30 @@ def query_model_usage(
     return sorted(found.values(), key=lambda r: (-r["requests"]["24h"], r["id"]))
 
 
+def merge_model_failures(
+    model_usage: list[dict[str, Any]], telemetry_models: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """Attach log-window failures to DB per-model usage rows (same 1h window).
+
+    Successes come from usageHistory (requests_1h, successful calls only);
+    failed attempts and final failures come from parsed 9Router logs over
+    the configured log window (default 1h, matching requests_1h).
+    Attempt success rate = ok / (ok + failed_attempts).
+    """
+    by_id = {m.get("id"): m for m in telemetry_models or []}
+    for row in model_usage or []:
+        tel = by_id.get(row.get("id")) or {}
+        ok = int(row.get("requests_1h") or 0)
+        failed = int(tel.get("failed_attempts") or 0)
+        denom = ok + failed
+        row["failed_attempts_1h"] = failed
+        row["final_failures_1h"] = int(tel.get("final_failures") or 0)
+        row["attempts_1h"] = denom
+        row["success_rate_1h"] = round(ok / denom * 100, 1) if denom else None
+        row["error_codes_1h"] = tel.get("error_codes") or {}
+    return model_usage or []
+
+
 def query_usage_timeseries(con: sqlite3.Connection, now: dt.datetime) -> dict[str, list[dict[str, Any]]]:
     """Zero-filled hourly (48h) and daily (60d) usage buckets for charts/deltas."""
     tokens_expr = "COALESCE(promptTokens, 0) + COALESCE(completionTokens, 0)"
@@ -909,6 +989,24 @@ def query_usage_timeseries(con: sqlite3.Connection, now: dt.datetime) -> dict[st
     return {"hourly": hourly, "daily": daily}
 
 
+def _github_error_detail(exc: BaseException) -> str:
+    """Short, secret-free description of a GitHub API failure for the snapshot/logs."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTPError {exc.code}"
+    if isinstance(exc, urllib.error.URLError):
+        reason = " ".join(str(exc.reason).split())[:160]
+        return f"URLError: {reason}" if reason else "URLError"
+    detail = " ".join(str(exc).split())[:160]
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+
+
+def _is_transient_github_error(exc: BaseException) -> bool:
+    """Transport failures and 429/5xx can clear on a quick retry; other 4xx cannot."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 429 or exc.code >= 500
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
 class Collector:
     """Thread-safe background collector with in-memory snapshot caching."""
 
@@ -920,8 +1018,9 @@ class Collector:
         self._registry_fetched_at: float = 0.0
         self._prs: list[dict[str, Any]] = []
         self._prs_error: str | None = None
-        self._prs_fetched_at: float = 0.0
+        self._prs_next_attempt_at: float = 0.0
         self._gh_comments: list[dict[str, Any]] = []
+        self._gh_comments_fetched_at: float = 0.0
         self._last_refresh: float = 0.0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1185,6 +1284,9 @@ class Collector:
                     token_saver["headroom"]["healthy"] = False
 
         info["telemetry"] = parse_9router_logs(log_text, configured_models)
+        info["model_usage"] = merge_model_failures(
+            info.get("model_usage") or [], info["telemetry"].get("models")
+        )
         token_saver["rtk"]["hits"] = info["telemetry"]["rtk_hits"]
         token_saver["headroom"]["calls"] = info["telemetry"]["headroom_calls"]
         token_saver["headroom"]["tokens_saved"] = info["telemetry"]["headroom_tokens_saved"]
@@ -1219,8 +1321,7 @@ class Collector:
         return self._registry_names
 
     def _fetch_prs(self, force: bool = False) -> tuple[list[dict[str, Any]], str | None]:
-        now = time.monotonic()
-        if not force and self._prs_fetched_at and (now - self._prs_fetched_at) < self.config.pr_poll_interval_seconds:
+        if not force and self._prs_next_attempt_at > time.monotonic():
             return self._prs, self._prs_error
         if not self.config.github_author:
             return [], None
@@ -1239,10 +1340,32 @@ class Collector:
         if self.config.github_token:
             headers["Authorization"] = f"Bearer {self.config.github_token}"
 
+        # Brief retries for transient failures (same pattern as the 9Router
+        # health probe): one dropped/timed-out request must not flap the
+        # dashboard into "GitHub PR fetch failed" for a full PR poll cycle.
+        payload: Any = None
+        last_exc: Exception | None = None
+        attempts = 3
+        for attempt in range(attempts):
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    payload = json.load(r)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt == attempts - 1 or not _is_transient_github_error(exc):
+                    break
+                time.sleep(0.5 * (attempt + 1))
+        if last_exc is not None:
+            self._prs_error = f"GitHub API error: {_github_error_detail(last_exc)}"
+            self._prs_next_attempt_at = time.monotonic() + min(15, self.config.pr_poll_interval_seconds)
+            sys.stderr.write(f"[hive-watch] GitHub PR fetch failed: {self._prs_error}\n")
+            sys.stderr.flush()
+            return self._prs, self._prs_error
+
         try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=10) as r:
-                payload = json.load(r)
             items = []
             for it in payload.get("items") or []:
                 body = it.get("body") or ""
@@ -1282,10 +1405,19 @@ class Collector:
                     break
             self._prs = items
             self._prs_error = None
-            self._prs_fetched_at = now
+            self._prs_next_attempt_at = time.monotonic() + self.config.pr_poll_interval_seconds
         except Exception as exc:
-            self._prs_error = f"GitHub API error: {type(exc).__name__}"
-            self._prs_fetched_at = now
+            self._prs_error = f"GitHub API error: {_github_error_detail(exc)}"
+            self._prs_next_attempt_at = time.monotonic() + min(15, self.config.pr_poll_interval_seconds)
+            sys.stderr.write(f"[hive-watch] GitHub PR fetch failed: {self._prs_error}\n")
+            sys.stderr.flush()
+
+        if self._prs_error is not None:
+            return self._prs, self._prs_error
+        # Events count against the unauthenticated core limit (60/h per IP);
+        # 5 minutes is fresh enough for comments and 5x cheaper than the PR poll.
+        if 300 > time.monotonic() - self._gh_comments_fetched_at:
+            return self._prs, self._prs_error
 
         # Also fetch recent public GitHub comment/review events (1 lightweight call)
         try:
@@ -1336,6 +1468,7 @@ class Collector:
                         }
                     )
             self._gh_comments = comments
+            self._gh_comments_fetched_at = time.monotonic()
         except Exception:
             pass
         return self._prs, self._prs_error
@@ -1357,6 +1490,9 @@ class Collector:
 
         relays = [normalize_relay(r) for r in raw_relays]
         hives = aggregate_hives(relays, registry_names)
+        with self._lock:
+            previous_hives = (self._snapshot or {}).get("hives")
+        hives = _apply_last_known_hive_stats(hives, previous_hives)
 
         usage_rows = ninerouter.pop("_usage_rows", [])
         key_to_relay = ninerouter.pop("_key_to_relay", {})

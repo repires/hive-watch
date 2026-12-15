@@ -6,7 +6,8 @@ Real-time, read-only monitoring dashboard for **Hive Contributor** agent fleets 
 
 - **Attention-first Overview**: KPIs, a Needs Attention strip (error relays, disconnected hives, gateway/Headroom down, labelled PRs, failure spikes, stale snapshot), an hourly throughput sparkline (OK/failure buckets derived from `tasks.all`), and recent failures + recent successes (per-item model badges) above the fold — the first screen answers "does anything need me?"
 - **Tabbed views**: Overview, Fleet, Work, PRs, and Models & Cost, with one global task window (24h / 7d / 30d / all) and shareable `#tab=<tab>&window=<window>` URLs. Fleet keeps relay search, state filter pills (`All`, `Working`, `Waiting`, `Error`), active issue links, subagent counts, `tmux attach` inspection, and the hives readiness matrix (`connected N/M`, `discovery-unavailable`).
-- **DB-backed per-model usage**: `ninerouter.model_usage` rows (`{id, provider, requests_24h, requests_1h, tokens_24h, est_cost_24h, last_seen}`) come from the 9Router `usageHistory` table — real requests/tokens/cost per model. No success rate is fabricated from it: `usageHistory` logs successful calls only, so there is no honest denominator.
+- **DB-backed per-model usage**: `ninerouter.model_usage` rows (`{id, provider, requests_24h, requests_1h, tokens_24h, est_cost_24h, last_seen}`) come from the 9Router `usageHistory` table — real requests/tokens/cost per model. `usageHistory` logs successful calls only, so it has no honest denominator on its own.
+- **Model success / failure view** (Models & Cost tab): per-model OK calls (DB, last hour) vs failed upstream attempts and final failures (parsed from 9Router logs over `NINEROUTER_LOG_SINCE`, default 1h). Attempt success = OK / (OK + failed attempts), with top error codes per model. Final failures are requests that still failed after all combo failover.
 - **Honest model attribution**: precedence is `resolved` (hub/relay-reported) > `exact` (per-relay key) > `window` (shared pool); per-task/PR tallies count `exact`/`resolved` only. In `window` mode `primary_model` is the declared combo alias (e.g. `9router/hive-free`), never the pool top model — ranked pool models stay in `models[]` labelled `~ pool` (pool-wide activity during the window, not that task's own calls). `resolved` is ready but unused today: the hub returns `model_source=unknown` for this fleet and relay activity carries only the combo alias.
 - **ETag polling & cached snapshot**: the background collector caches the snapshot; `/api/snapshot` serves the cached copy with an `ETag`, and clients sending `If-None-Match` get a `304` on unchanged polls (no re-render).
 - **Zero-dependency Python 3.12 backend**: stdlib only, vanilla JS, no build step, strict CSP & security headers, read-only by design.
@@ -73,6 +74,15 @@ cd worker
 npx wrangler deploy
 npx wrangler secret put INGEST_TOKEN
 ```
+
+Deploying `hive.pires.pro` specifically: use the gitignored local config, not the committed template above, so the custom-domain route and viewer allowlist are applied:
+
+```bash
+cd worker
+npx wrangler deploy -c wrangler.local.toml
+```
+
+Plain `wrangler deploy` uses `wrangler.toml` (template domain, no route) and its fail-closed `REQUIRE_CF_ACCESS=true`. The `hive.pires.pro` deployment intentionally diverges: by owner decision the dashboard is open to anyone with the link, so `wrangler.local.toml` sets `REQUIRE_CF_ACCESS=false` and no Cloudflare Access application covers the hostname. Do not flip the local config to `true` without also creating an Access app (self-hosted, hostname = custom domain, `allow` policy for the viewer emails): the flag alone injects no headers, and without an Access app the Worker returns `401 {"error":"Cloudflare Access authentication required"}` for every viewer instead of a login redirect. That mismatch broke the site on 2026-12-14 (Worker v26).
 
 Then set `PUSH_URL=https://<your-domain>/api/ingest` and `PUSH_TOKEN=<INGEST_TOKEN>` on the host `hive-watch` container.
 

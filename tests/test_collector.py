@@ -10,11 +10,13 @@ from unittest.mock import patch
 
 from app.collector import (
     Collector,
+    _apply_last_known_hive_stats,
     aggregate_hives,
     attribute_pr_models,
     build_usage_index,
     attribute_task_models,
     compute_work_done,
+    merge_model_failures,
     natural_key,
     normalize_relay,
     parse_9router_logs,
@@ -115,6 +117,54 @@ class TestCollector(unittest.TestCase):
         self.assertEqual(len(res["models"]), 2)
         self.assertEqual(res["top_errors"][0]["status"], "429")
 
+    def test_parse_9router_logs_failures_per_model(self) -> None:
+        sample = "\n".join(
+            [
+                "[11:00:00] 🔴 ✗ ERROR 429 · nvidia/moonshotai/kimi-k3.1-pro · 1200ms",
+                "[11:00:01] 🔴 ✗ ERROR 429 · nvidia/moonshotai/kimi-k3.1-pro · 1300ms",
+                "[11:00:02] 🟠 ✗ ERROR 502 · nvidia/moonshotai/kimi-k3.1-pro · 90000ms",
+                "[11:00:03] ⚠️  [CHAT] [nvidia/moonshotai/kimi-k3.1-pro] [429]: Too Many Requests",
+                "[11:00:04] 🔴 ✗ ERROR 503 · nvidia/stepfun-ai/step-5-preview · 5000ms",
+                "[11:00:05] 🔴 ✗ ERROR 500 · other/provider-model · 100ms",
+            ]
+        )
+        res = parse_9router_logs(
+            sample,
+            configured_models=[
+                "nvidia/moonshotai/kimi-k3.1-pro",
+                "nvidia/stepfun-ai/step-5-preview",
+            ],
+        )
+        by_id = {m["id"]: m for m in res["models"]}
+        self.assertEqual(len(res["models"]), 2)
+        self.assertEqual(by_id["nvidia/moonshotai/kimi-k3.1-pro"]["failed_attempts"], 3)
+        self.assertEqual(by_id["nvidia/moonshotai/kimi-k3.1-pro"]["final_failures"], 1)
+        self.assertEqual(
+            by_id["nvidia/moonshotai/kimi-k3.1-pro"]["error_codes"], {"429": 2, "502": 1}
+        )
+        self.assertEqual(by_id["nvidia/stepfun-ai/step-5-preview"]["failed_attempts"], 1)
+        self.assertEqual(by_id["nvidia/stepfun-ai/step-5-preview"]["final_failures"], 0)
+        self.assertEqual(res["failed_attempts"], 4)
+        self.assertEqual(res["final_failures"], 1)
+
+    def test_merge_model_failures_success_rate(self) -> None:
+        usage = [
+            {"id": "nvidia/a", "requests_1h": 90},
+            {"id": "nvidia/b", "requests_1h": 0},
+            {"id": "nvidia/c", "requests_1h": 5},
+        ]
+        telemetry_models = [
+            {"id": "nvidia/a", "failed_attempts": 10, "final_failures": 2, "error_codes": {"429": 10}},
+            {"id": "nvidia/b", "failed_attempts": 4, "final_failures": 4, "error_codes": {"502": 4}},
+        ]
+        merged = merge_model_failures(usage, telemetry_models)
+        self.assertEqual(merged[0]["success_rate_1h"], 90.0)
+        self.assertEqual(merged[0]["attempts_1h"], 100)
+        self.assertEqual(merged[0]["final_failures_1h"], 2)
+        self.assertEqual(merged[0]["error_codes_1h"], {"429": 10})
+        self.assertEqual(merged[1]["success_rate_1h"], 0.0)
+        self.assertEqual(merged[2]["success_rate_1h"], 100.0)
+
     def test_normalize_relay_working_and_stopped(self) -> None:
         working = normalize_relay(
             {
@@ -168,6 +218,73 @@ class TestCollector(unittest.TestCase):
         self.assertEqual(hives[0]["actionable_items"], 3)
         self.assertFalse(hives[1]["healthy"])
         self.assertEqual(hives[1]["issues"], {"discovery-unavailable": 1})
+
+    def test_last_known_hives_hold_total_discovery_flap(self) -> None:
+        previous = [
+            {
+                "rank": 1,
+                "name": "Hive One (org)",
+                "host": "h1.example",
+                "connected": 2,
+                "total": 2,
+                "healthy": True,
+                "issues": {},
+                "queues": [{"state": "no-match", "count": 2}],
+                "actionable_items": 3,
+            }
+        ]
+        relays = [
+            {
+                "subscriptions": [
+                    {"hive": "https://h1.example/ws", "readiness": "discovery-unavailable", "queue_state": "working"},
+                    {"hive": "https://h1.example/ws", "readiness": "discovery-unavailable", "queue_state": "no-match"},
+                ]
+            }
+        ]
+        hives = _apply_last_known_hive_stats(aggregate_hives(relays, {}), previous)
+        self.assertEqual(hives[0]["connected"], 2)
+        self.assertEqual(hives[0]["total"], 2)
+        self.assertFalse(hives[0]["healthy"])
+        self.assertEqual(hives[0]["issues"], {"discovery-unavailable": 2})
+        self.assertEqual(hives[0]["queues"], [{"state": "no-match", "count": 2}])
+        self.assertEqual(hives[0]["actionable_items"], 3)
+
+    def test_last_known_hives_partial_flap_and_no_previous_unchanged(self) -> None:
+        previous = [
+            {
+                "rank": 1,
+                "name": "Hive One (org)",
+                "host": "h1.example",
+                "connected": 2,
+                "total": 2,
+                "healthy": True,
+                "issues": {},
+                "queues": [{"state": "no-match", "count": 2}],
+                "actionable_items": 3,
+            }
+        ]
+        partial = [
+            {
+                "subscriptions": [
+                    {"hive": "https://h1.example/ws", "readiness": "connected", "queue_state": "working"},
+                    {"hive": "https://h1.example/ws", "readiness": "discovery-unavailable", "queue_state": None},
+                ]
+            }
+        ]
+        hives = _apply_last_known_hive_stats(aggregate_hives(partial, {}), previous)
+        self.assertEqual(hives[0]["connected"], 1)
+        self.assertEqual(hives[0]["issues"], {"discovery-unavailable": 1})
+
+        down = _apply_last_known_hive_stats(aggregate_hives(partial, {}), None)
+        self.assertEqual(down[0]["connected"], 1)
+        flat = _apply_last_known_hive_stats(
+            aggregate_hives(
+                [{"subscriptions": [{"hive": "https://h1.example/ws", "readiness": "discovery-unavailable", "queue_state": None}]}],
+                {},
+            ),
+            [{"host": "h1.example", "connected": 0, "queues": [], "actionable_items": None}],
+        )
+        self.assertEqual(flat[0]["connected"], 0)
 
     def test_resolve_task_github_status(self) -> None:
         prs = [
@@ -615,6 +732,93 @@ class Test9RouterHealthProbe(unittest.TestCase):
         self.assertEqual(status, "URLError")
         self.assertIsNone(latency)
         self.assertEqual(urlopen.call_count, 3)
+
+
+class TestFetchPrsRetries(unittest.TestCase):
+    def _ok_response(self, body: bytes):
+        from unittest.mock import MagicMock
+
+        ctx = MagicMock()
+        ctx.__enter__.return_value.read.return_value = body
+        return ctx
+
+    def _collector(self) -> Collector:
+        return Collector(Config(github_author="repires", pr_poll_interval_seconds=60))
+
+    def test_transient_urlerror_retries_then_succeeds(self) -> None:
+        import urllib.error
+
+        collector = self._collector()
+        with (
+            patch(
+                "app.collector.urllib.request.urlopen",
+                side_effect=[
+                    urllib.error.URLError("timed out"),
+                    self._ok_response(b'{"items": []}'),
+                    self._ok_response(b"[]"),
+                ],
+            ) as urlopen,
+            patch("app.collector.time.sleep") as sleep,
+        ):
+            items, error = collector._fetch_prs()
+        self.assertEqual(items, [])
+        self.assertIsNone(error)
+        self.assertEqual(urlopen.call_count, 3)
+        sleep.assert_called_once_with(0.5)
+
+    def test_persistent_urlerror_reports_reason_and_retries_soon(self) -> None:
+        import urllib.error
+
+        collector = self._collector()
+        err = urllib.error.URLError("timed out")
+        with (
+            patch(
+                "app.collector.urllib.request.urlopen",
+                side_effect=[err, err, err],
+            ) as urlopen,
+            patch("app.collector.time.sleep"),
+        ):
+            _, error = collector._fetch_prs()
+            self.assertEqual(error, "GitHub API error: URLError: timed out")
+            self.assertEqual(urlopen.call_count, 3)
+            # Failure is cached only briefly: an unforced call right away
+            # does not hit GitHub again (and events are skipped), but the
+            # next attempt comes due within 15s, not a full PR poll later.
+            _, error2 = collector._fetch_prs()
+            self.assertEqual(urlopen.call_count, 3)
+            self.assertEqual(error2, error)
+            self.assertGreater(collector._prs_next_attempt_at, time.monotonic())
+            self.assertLessEqual(collector._prs_next_attempt_at - time.monotonic(), 15)
+
+    def test_http_403_is_not_retried(self) -> None:
+        import urllib.error
+
+        collector = self._collector()
+        err = urllib.error.HTTPError(
+            "https://api.github.com/search/issues", 403, "Forbidden", None, None
+        )
+        with patch(
+            "app.collector.urllib.request.urlopen", side_effect=[err]
+        ) as urlopen:
+            _, error = collector._fetch_prs()
+        self.assertEqual(error, "GitHub API error: HTTPError 403")
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_events_fetch_throttled_to_five_minutes(self) -> None:
+        collector = self._collector()
+        with patch(
+            "app.collector.urllib.request.urlopen",
+            side_effect=[
+                self._ok_response(b'{"items": []}'),
+                self._ok_response(b"[]"),
+                self._ok_response(b'{"items": []}'),
+            ],
+        ) as urlopen:
+            collector._fetch_prs()
+            self.assertEqual(urlopen.call_count, 2)
+            # Forced refresh re-runs the PR search but skips the events call.
+            collector._fetch_prs(force=True)
+            self.assertEqual(urlopen.call_count, 3)
 
 
 class TestSubagentsForWindow(unittest.TestCase):
