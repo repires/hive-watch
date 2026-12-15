@@ -1441,6 +1441,18 @@ def excluded_hub_rows(plan: dict[str, Any] | None, relays: list[dict[str, Any]],
     return out
 
 
+def hub_api_base(url: str) -> str:
+    """HTTP(S) API base for a hub subscription URL (ws/wss and /contribute normalized)."""
+    u = str(url or "").strip().rstrip("/")
+    if u.startswith("wss://"):
+        u = "https://" + u[6:]
+    elif u.startswith("ws://"):
+        u = "http://" + u[5:]
+    if u.endswith("/contribute"):
+        u = u[: -len("/contribute")]
+    return u
+
+
 def compute_pr_kpi(
     hub_runs: list[dict[str, Any]],
     roll_windows: list,
@@ -2921,7 +2933,7 @@ class Collector:
         self._roll_windows = [w for w in self._roll_windows if w[1] >= _cutoff][-500:]
         hub_urls = sorted(
             {
-                str(s.get("hive") or "").rstrip("/")
+                hub_api_base(str(s.get("hive") or ""))
                 for r in relays
                 for s in (r.get("subscriptions") or [])
                 if s.get("hive")

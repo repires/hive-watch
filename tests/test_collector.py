@@ -25,6 +25,7 @@ from app.collector import (
     compute_pin_status,
     compute_pr_kpi,
     excluded_hub_rows,
+    hub_api_base,
     load_autoscale_state,
     load_bench_summary,
     split_testbed_runs,
@@ -1674,3 +1675,10 @@ class TestExcludedHubRows(unittest.TestCase):
         self.assertEqual((r["host"], r["name"], r["reason"]), ("x.example", "Hive Commons", "excluded (operator list)"))
         self.assertEqual(r["pins"], [{"model": "m-a", "pinned": 1}, {"model": "m-b", "pinned": 2}])
         self.assertEqual(excluded_hub_rows(None, relays, {}), [])
+
+
+class TestHubApiBase(unittest.TestCase):
+    def test_normalizes_ws_and_contribute_path(self) -> None:
+        self.assertEqual(hub_api_base("ws://172.17.0.1:3601/contribute"), "http://172.17.0.1:3601")
+        self.assertEqual(hub_api_base("wss://school.tunaos.org/contribute/"), "https://school.tunaos.org")
+        self.assertEqual(hub_api_base("https://reef.tunaos.org/"), "https://reef.tunaos.org")
