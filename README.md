@@ -34,6 +34,21 @@ New: `quality` — `{coverage_start, coverage_end, hub_runs, local_runs, matched
 
 New: `model_floor` — `{models: [declared relay models], hubs_ok, hubs_total, hubs: [{host, name, model, status (ranked|insufficient|absent), rank, score, merged_prs, runs, verified_pr_run_rate, nothing_to_ship_rate, setup_reliability, accepted_top}]}` from each subscribed hub's effective-models ranking, throttled to 2 minutes.
 
+New: `model_ranking` — cross-hub model ranking, refreshed every 15 min in a background thread (`MODEL_RANKING=false` turns it off; `MODEL_RANKING_INTERVAL`, `MODEL_RANKING_TIMEOUT`, `PRICE_LIST_URL`). The collector reads `/api/contribute/effective-models` from every host in the Hive registry plus every hub our relays subscribe to (private test hubs excluded), sums each canonical model's rows over all contributors, and reports `{generated_at, method, hubs_ok, hubs_total, hubs: [{host, name, ok, error, models, runs, window, runs_since}], models: [...]}`. Per model:
+- `yield_rate` is verified-PR runs ÷ runs.
+- `merge_rate` is merged ÷ (merged + closed unmerged).
+- `success_rate` is yield × merge rate, the expected merged PR per run. `ci95` multiplies the Wilson bounds of the two rates.
+- `rank` orders models by the lower bound of `ci95`. `tie_with_above` is set when a model's interval overlaps the row above.
+- `tier` is A from 45%, B from 30%, C from 15%, and D below that. A model needs 20+ runs and 10+ decided PRs for a tier, unless its whole interval is already below C.
+- `tokens_per_run` comes from runs that reported usage.
+- `cost_per_run_usd` and `cost_per_merged_usd` use list prices from the OpenRouter price list. The input share is measured from our runs, and no cache discount is applied, so both are upper bounds. `hub_cost_per_merged_usd` is set where a hub reports cost.
+- `pareto` marks the cost/quality frontier.
+- Hub buckets that are not a model (`unknown`, `router-alias-unresolved`, and combo aliases such as `hive-free`) carry `unattributed: true` and are never ranked.
+
+The method follows akitaonrails.com's LLM benchmarks v4/v5: quality, cost and speed stay separate columns, and small gaps count as ties.
+
+New: `testbed.kpi.*.models[].ci_green_issues` / `ci_green_rate` / `gate` — issues whose verified PR also passed the `testbed/quality-gate` commit status. That status is posted by the test repo's own workflow (`.github/workflows/testbed-quality-gate.yml` on `repires/hive-testbed`), which runs syntax, gofmt and go build/vet/test checks on the touched packages. A hub "verified" PR only proves the PR exists and is ours.
+
 New: `ninerouter.model_usage` — per-model `{id, provider, requests_24h, requests_1h, tokens_24h, est_cost_24h, last_seen}` rows aggregated from `usageHistory` (combo-scoped when the combo's models are known).
 
 New: `tasks.all[].subagents` and `relays[].task.subagents` — total subagents spawned during the task's OMP parent session (0 when none). `relays[].subagents` remains the live running count. Historical totals are derived from the session files retained in each relay container, so they cover finished tasks back to the retained activity window.

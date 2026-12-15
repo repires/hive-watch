@@ -95,6 +95,15 @@ class TestRank(unittest.TestCase):
         self.assertTrue(by["flash-2"]["pareto"])
         self.assertFalse(by["claude-x-1"]["pareto"])
 
+    def test_many_runs_no_prs_ranks_d(self):
+        p = {"h": {"ranked": [row("claude-x-1", 40, 30, 28, 2)], "insufficient": [row("dud", 300, 0, 0, 0), row("few", 30, 4, 3, 1)]}}
+        by = {r["model"]: r for r in mr.rank_models(mr.aggregate(p), {})}
+        self.assertFalse(by["dud"]["insufficient"])
+        self.assertEqual(by["dud"]["tier"], "D")
+        self.assertEqual(by["dud"]["success_rate"], 0.0)
+        self.assertEqual(by["dud"]["rank"], 2)
+        self.assertTrue(by["few"]["insufficient"])  # 4 decided PRs, interval still wide
+
     def test_local_models_have_no_price(self):
         p = {"h": {"ranked": [row("qwen4-35b-gguf-q5", 30, 15, 12, 3, tokens=1_000_000, known=30)]}}
         r = mr.rank_models(mr.aggregate(p), mr.build_price_index(PRICES))[0]

@@ -252,10 +252,18 @@ def rank_models(
         y = vruns / runs if runs else None
         mr = merged / decided if decided else None
         y_ci = wilson(vruns, runs)
-        mr_ci = wilson(merged, decided)
-        success = y * mr if y is not None and mr is not None else None
+        mr_ci = wilson(merged, decided) or ((0.0, 1.0) if y_ci else None)
+        if y is not None and mr is not None:
+            success = y * mr
+        elif y == 0:
+            success = 0.0  # never produced a verified PR: no merge rate needed
+        else:
+            success = None
         s_ci = (y_ci[0] * mr_ci[0], y_ci[1] * mr_ci[1]) if y_ci and mr_ci else None
-        insufficient = pseudo or runs < min_runs or decided < min_decided
+        # Few decided PRs still rank when the interval is already below tier C
+        # (hundreds of runs, almost no PRs): "clearly bad" is a result too.
+        clearly_low = s_ci is not None and s_ci[1] < TIER_CUTOFFS[-1][1]
+        insufficient = pseudo or runs < min_runs or success is None or (decided < min_decided and not clearly_low)
         known = int(g["usage_known_runs"])
         tokens_per_run = g["tokens"] / known if known else None
 
@@ -386,7 +394,7 @@ METHOD = {
     "success": "yield x merge_rate = expected merged PR per run; ci95 = product of Wilson bounds",
     "rank": "by the lower bound of success; tie_with_above when intervals overlap",
     "tiers": "A >= 45%, B >= 30%, C >= 15%, D below (success point estimate); only for sufficient rows",
-    "sufficient": f"runs >= {MIN_RUNS} and decided PRs >= {MIN_DECIDED_PRS}",
+    "sufficient": f"runs >= {MIN_RUNS} and (decided PRs >= {MIN_DECIDED_PRS} or the whole interval is below tier C)",
     "cost": "tokens per usage-reporting run x blended list price (input share measured from our runs); no cache discount = upper bound",
     "cost_per_merged": "cost per run x runs / merged PRs",
     "pareto": "no other ranked model has both higher-or-equal success and lower-or-equal cost per merged PR",
