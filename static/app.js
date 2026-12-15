@@ -1755,7 +1755,7 @@
   }
 
   function setTab(tab, focusTab = false) {
-    if (!["overview", "fleet", "work", "effectiveness", "prs", "models"].includes(tab)) tab = "overview";
+    if (!["overview", "fleet", "work", "effectiveness", "ranking", "prs", "models"].includes(tab)) tab = "overview";
     state.tab = tab;
     document.querySelectorAll("[data-tab]").forEach((b) => {
       const on = b.dataset.tab === tab;
@@ -2100,15 +2100,105 @@
   }
 
 
+  function canonModel(name) {
+    let x = String(name || "").trim().toLowerCase().replace(/:(free|batch|tee|beta|extended|nitro|floor|thinking)$/, "");
+    x = x.split("/").pop().replace(/_/g, "-").replace(/-{2,}/g, "-");
+    return x.replace(/^-+|-+$/g, "");
+  }
+
+  function ourModels(snap) {
+    const mf = snap.model_floor || {};
+    return new Set((mf.models || []).map(canonModel));
+  }
+
+  function renderRankingExtras(snap) {
+    const mr = snap.model_ranking || null;
+    const tiles = document.getElementById("ranking-tiles");
+    const chart = document.getElementById("ranking-chart");
+    const hubsEl = document.getElementById("ranking-hubs");
+    const methodEl = document.getElementById("ranking-method");
+    if (!tiles) return;
+    [tiles, chart, hubsEl, methodEl].forEach((n) => n.replaceChildren());
+    if (!mr) {
+      $("ranking-badge").textContent = "—";
+      tiles.appendChild(el("p", { class: "meta-text" }, "Ranking not collected yet (first refresh runs in the background, every 15 min)."));
+      return;
+    }
+    const models = mr.models || [];
+    const ranked = models.filter((m) => m.rank);
+    const ours = ourModels(snap);
+    $("ranking-badge").textContent = `${ranked.length} ranked / ${models.length} models`;
+    $("ranking-summary-meta").textContent = `${mr.hubs_ok}/${mr.hubs_total} hubs answered · refreshed ${String(mr.generated_at || "").replace("T", " ").slice(0, 16)}Z`;
+    const usd = (v) => (v === null || v === undefined ? "—" : v >= 1 ? `$${v.toFixed(2)}` : `$${v.toFixed(3)}`);
+    const tile = (label, value, sub) => el("div", { class: "conc-tile" },
+      el("span", { class: "conc-tile-label" }, label),
+      el("span", { class: "conc-tile-value", style: "font-size:1rem;word-break:break-word" }, value),
+      sub ? el("span", { class: "conc-tile-sub" }, sub) : null);
+    const leader = ranked[0];
+    const cheapest = ranked.filter((m) => m.cost_per_merged_usd !== null && m.cost_per_merged_usd !== undefined).sort((a, b) => a.cost_per_merged_usd - b.cost_per_merged_usd)[0];
+    const oursRanked = models.filter((m) => ours.has(m.model));
+    const bestOurs = oursRanked.filter((m) => m.rank).sort((a, b) => a.rank - b.rank)[0];
+    const runsTotal = models.reduce((a, m) => a + (m.runs || 0), 0);
+    tiles.append(
+      tile("Most effective", leader ? leader.model : "—", leader ? `${leader.success_rate}% merged PR / run · tier ${leader.tier}` : ""),
+      tile("Cheapest per merged PR", cheapest ? cheapest.model : "—", cheapest ? `${usd(cheapest.cost_per_merged_usd)} (list price, upper bound)` : "no ranked model reports usage"),
+      tile("Our best ranked model", bestOurs ? `#${bestOurs.rank} ${bestOurs.model}` : "none ranked", `${oursRanked.length} of our declared models appear on hubs`),
+      tile("Runs counted", runsTotal.toLocaleString(), `${mr.hubs_ok} hubs · ${models.filter((m) => m.unattributed).length} unattributed buckets`),
+    );
+
+    // Forest plot: point = success, bar = 95% interval, one row per ranked model.
+    if (ranked.length) {
+      const rowH = 22, padL = 230, padR = 60, W = 760, H = ranked.length * rowH + 34;
+      const x = (v) => padL + (Math.max(0, Math.min(100, v)) / 100) * (W - padL - padR);
+      const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: String(W), height: String(H), class: "ranking-forest", "aria-hidden": "true" });
+      for (const g of [0, 15, 30, 45, 60, 80, 100]) {
+        svg.appendChild(svgEl("line", { x1: x(g), x2: x(g), y1: 6, y2: H - 22, stroke: "var(--border)", "stroke-dasharray": [15, 30, 45].includes(g) ? "4 3" : "" }));
+        svg.appendChild(svgEl("text", { x: x(g), y: H - 6, "text-anchor": "middle", fill: "var(--text-secondary)", "font-size": "11" }, `${g}%`));
+      }
+      ranked.forEach((m, i) => {
+        const y = 14 + i * rowH;
+        const color = m.tier === "A" ? "var(--green)" : m.tier === "B" ? "var(--sky)" : m.tier === "C" ? "var(--amber)" : "var(--red)";
+        svg.appendChild(svgEl("text", { x: padL - 8, y: y + 4, "text-anchor": "end", fill: ours.has(m.model) ? "var(--sky)" : "currentColor", "font-size": "12", "font-weight": ours.has(m.model) ? "700" : "400" }, `${m.tie_with_above ? "≈" : ""}${m.rank}. ${m.model.length > 30 ? m.model.slice(0, 29) + "…" : m.model}`));
+        if (m.ci95) svg.appendChild(svgEl("line", { x1: x(m.ci95[0]), x2: x(m.ci95[1]), y1: y, y2: y, stroke: color, "stroke-width": "4", "stroke-linecap": "round", opacity: "0.45" }));
+        svg.appendChild(svgEl("circle", { cx: x(m.success_rate || 0), cy: y, r: "5", fill: color }));
+        svg.appendChild(svgEl("text", { x: W - padR + 8, y: y + 4, fill: "var(--text-secondary)", "font-size": "11" }, `${m.success_rate}% ${m.tier}`));
+      });
+      const summary = `Ranked models by merged PR per run: ` + ranked.map((m) => `${m.rank} ${m.model} ${m.success_rate}% (interval ${m.ci95 ? m.ci95.join("–") : "?"}%), tier ${m.tier}`).join("; ");
+      chart.appendChild(el("div", { class: "ranking-forest-wrap", tabindex: "0", role: "region", "aria-label": "Ranking chart (scrolls sideways on small screens)" },
+        el("div", { role: "img", "aria-label": summary }, svg)));
+      chart.appendChild(el("p", { class: "meta-text" }, "Dashed lines mark the tier cutoffs (C 15%, B 30%, A 45%). Colour = tier; bold blue names are models our relays declare."));
+    } else {
+      chart.appendChild(el("p", { class: "meta-text" }, "No model has enough runs to rank yet."));
+    }
+
+    const hubs = (mr.hubs || []).slice().sort((a, b) => (b.ok - a.ok) || (b.runs - a.runs));
+    $("ranking-hubs-badge").textContent = `${mr.hubs_ok}/${mr.hubs_total}`;
+    hubsEl.appendChild(el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Hub coverage" },
+      el("table", { class: "data-table" },
+        el("thead", {}, el("tr", {}, ...["Hub", "Status", "Models", "Runs", "Runs since"].map((h, i) => el("th", { scope: "col", class: i === 2 || i === 3 ? "num" : "" }, h)))),
+        el("tbody", {}, ...hubs.map((h) => el("tr", {},
+          el("td", { title: h.host }, h.name || h.host),
+          el("td", {}, el("span", { class: `pill ${h.ok ? "pill-green" : "pill-red"}` }, h.ok ? "answered" : `unreachable (${h.error || "error"})`)),
+          el("td", { class: "num mono" }, String(h.models ?? 0)),
+          el("td", { class: "num mono" }, String(h.runs ?? 0)),
+          el("td", { class: "mono" }, String(h.runs_since || "—").slice(0, 10))))))));
+
+    const method = mr.method || {};
+    const labels = { yield: "Verified PR / run", merge_rate: "Merge rate", success: "Merged PR / run", rank: "Rank", tiers: "Tiers", sufficient: "Enough data", cost: "Cost per run", cost_per_merged: "Cost per merged PR", pareto: "Frontier", unattributed: "Unattributed", source: "Source", window: "Window", inspiration: "Inspiration" };
+    methodEl.appendChild(el("dl", { class: "method-list" }, ...Object.entries(labels).filter(([k]) => method[k]).flatMap(([k, label]) => [el("dt", {}, label), el("dd", { class: "meta-text" }, String(method[k]))])));
+    methodEl.appendChild(el("p", { class: "meta-text" }, `Input share ${method.input_share} (${method.input_share_source || "default"}); ${method.prices_known || 0} list prices from ${method.price_list || "—"}. Testbed and offline-benchmark results for our own models are on the Effectiveness tab (different instruments, not comparable with this table).`));
+  }
+
   const rankingView = { sort: "rank", showAll: false };
 
   function renderModelRanking(snap) {
-    const panel = document.querySelector('[data-panel="effectiveness"]');
-    if (!panel) return;
+    const slot = document.getElementById("ranking-table-slot");
+    if (!slot) return;
+    renderRankingExtras(snap);
     let card = document.getElementById("ranking-card");
     if (!card) {
       const sortBtn = (key, label) => {
-        const b = el("button", { type: "button", class: "pill pill-muted pill-btn", "data-sort": key, "aria-pressed": String(rankingView.sort === key) }, label);
+        const b = el("button", { type: "button", class: "pill pill-muted pill-btn", "data-rank-sort": key, "aria-pressed": String(rankingView.sort === key) }, label);
         b.addEventListener("click", () => { rankingView.sort = key; renderModelRanking(state.snapshot); });
         return b;
       };
@@ -2117,17 +2207,16 @@
       card = el("section", { class: "card", id: "ranking-card", "aria-labelledby": "h-ranking" },
         el("div", { class: "card-header" },
           el("div", { class: "card-title-group" },
-            el("h2", { id: "h-ranking" }, "Model ranking — every registered hub, every contributor"),
+            el("h2", { id: "h-ranking" }, "Ranking table"),
             el("span", { class: "meta-text", id: "ranking-meta" }, "")),
           el("div", { class: "card-actions", role: "group", "aria-label": "Sort ranking", style: "display:flex;gap:8px;flex-wrap:wrap;align-items:center" },
             sortBtn("rank", "Most effective"), sortBtn("cost", "Most cost-effective"),
             el("label", { for: "ranking-all", class: "meta-text" }, allBox, " show insufficient / unattributed"))),
         el("div", { id: "ranking-body" }));
-      const tb = document.getElementById("testbed-card");
-      if (tb) panel.insertBefore(card, tb); else panel.appendChild(card);
+      slot.appendChild(card);
     }
-    card.querySelectorAll("button[data-sort]").forEach((b) => {
-      const on = b.dataset.sort === rankingView.sort;
+    card.querySelectorAll("button[data-rank-sort]").forEach((b) => {
+      const on = b.dataset.rankSort === rankingView.sort;
       b.setAttribute("aria-pressed", String(on));
       b.className = `pill pill-${on ? "sky" : "muted"} pill-btn`;
     });
@@ -2158,7 +2247,7 @@
         el("tbody", {}, ...rows.map((m) => el("tr", {},
           el("td", { class: "mono" }, m.rank ? `${m.tie_with_above ? "≈" : ""}${m.rank}` : "—"),
           el("td", {}, tierPill(m)),
-          el("td", { class: "mono", title: (m.aliases || []).join(", ") }, m.model),
+          el("td", { class: "mono", title: (m.aliases || []).join(", ") }, m.model, ourModels(snap).has(m.model) ? el("span", { class: "pill pill-sky", style: "margin-left:6px", title: "a model our relays declare" }, "ours") : ""),
           el("td", { class: "num mono", title: (m.hub_ranks || []).map((h) => `${h.host}: ${h.rank ? "#" + h.rank : h.bucket}`).join("\n") }, String(m.hubs)),
           el("td", { class: "num mono" }, String(m.runs)),
           el("td", { class: "num mono" }, String(m.merged_prs)),
@@ -2191,7 +2280,7 @@
     memo("workdone", [snap.work_done, state.window], () => renderWorkDone(snap));
     memo("quality", [snap.quality, snap.model_floor, snap.hub_auth, snap.pr_kpi, state.window], () => renderQuality(snap));
     memo("testbed", [snap.testbed], () => renderTestbed(snap));
-    memo("ranking", [snap.model_ranking], () => renderModelRanking(snap));
+    memo("ranking", [snap.model_ranking, snap.model_floor], () => renderModelRanking(snap));
     memo("models", [snap.ninerouter, state.modelSearch, state.modelSort, state.window], () => render9Router(snap));
     memo("relays", [snap.relays, state.relayFilter, state.relaySearch], () => renderRelays(snap));
     memo("prs", [snap.prs, state.prFilter, state.window], () => renderPRs(snap));
@@ -2207,7 +2296,7 @@
   function paletteItems() {
     const snap = state.snapshot;
     const items = [];
-    const tabs = [["overview", "Overview"], ["fleet", "Fleet — relays & hives"], ["work", "Work — tasks & rollups"], ["effectiveness", "Effectiveness — run quality & model floor"], ["prs", "PRs Progress"], ["models", "Models & Cost — 9Router usage"]];
+    const tabs = [["overview", "Overview"], ["fleet", "Fleet — relays & hives"], ["work", "Work — tasks & rollups"], ["effectiveness", "Effectiveness — run quality & model floor"], ["ranking", "Model Ranking — all hubs, effectiveness & cost"], ["prs", "PRs Progress"], ["models", "Models & Cost — 9Router usage"]];
     for (const [id, label] of tabs) items.push({ label, hint: "View", run: () => setTab(id) });
     items.push({ label: state.paused ? "Resume auto-refresh" : "Pause auto-refresh", hint: "Action", run: () => $("pause-btn").click() });
     items.push({ label: "Refresh now", hint: "Action", run: () => fetchSnapshot(true) });

@@ -1292,3 +1292,10 @@ html {
     stroke: CanvasText;
   }
 }
+
+/* Model Ranking tab */
+.ranking-forest-wrap { overflow-x: auto; }
+.ranking-forest { display: block; max-width: 100%; min-width: 620px; height: auto; color: var(--text-primary, #e6edf3); }
+.method-list { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0 0 8px; }
+.method-list dt { font-weight: 600; }
+.method-list dd { margin: 0; }

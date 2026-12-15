@@ -46,6 +46,7 @@
       <button type="button" role="tab" class="tab-btn" id="tab-fleet" data-tab="fleet" aria-selected="false" aria-controls="panel-fleet" tabindex="-1">Fleet</button>
       <button type="button" role="tab" class="tab-btn" id="tab-work" data-tab="work" aria-selected="false" aria-controls="panel-work" tabindex="-1">Work</button>
       <button type="button" role="tab" class="tab-btn" id="tab-effectiveness" data-tab="effectiveness" aria-selected="false" aria-controls="panel-effectiveness" tabindex="-1">Effectiveness</button>
+      <button type="button" role="tab" class="tab-btn" id="tab-ranking" data-tab="ranking" aria-selected="false" aria-controls="panel-ranking" tabindex="-1">Model Ranking</button>
       <button type="button" role="tab" class="tab-btn" id="tab-prs" data-tab="prs" aria-selected="false" aria-controls="panel-prs" tabindex="-1">PRs</button>
       <button type="button" role="tab" class="tab-btn" id="tab-models" data-tab="models" aria-selected="false" aria-controls="panel-models" tabindex="-1">Models &amp; Cost</button>
     </div>
@@ -360,6 +361,44 @@
         <p class="meta-text" id="quality-note"></p>
       </section>
 
+    </section>
+
+<!-- ============ MODEL RANKING ============ -->
+    <section data-panel="ranking" id="panel-ranking" role="tabpanel" aria-labelledby="tab-ranking" hidden>
+      <section class="card" aria-labelledby="h-ranking-summary">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 id="h-ranking-summary">Model Ranking — every registered hub, every contributor</h2>
+            <span class="count-badge" id="ranking-badge">—</span>
+          </div>
+          <span class="meta-text" id="ranking-summary-meta"></span>
+        </div>
+        <div class="concurrency-metrics" id="ranking-tiles" role="group" aria-label="Ranking headline figures"></div>
+      </section>
+      <section class="card" aria-labelledby="h-ranking-chart">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 id="h-ranking-chart">Merged PR per run, with 95% interval</h2>
+          </div>
+          <span class="meta-text">ranked models · bars overlapping = tie within noise · the table below has the same data</span>
+        </div>
+        <div id="ranking-chart"></div>
+      </section>
+      <div id="ranking-table-slot"></div>
+      <section class="card" aria-labelledby="h-ranking-hubs">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 id="h-ranking-hubs">Hub coverage</h2>
+            <span class="count-badge" id="ranking-hubs-badge">—</span>
+          </div>
+          <span class="meta-text">public /api/contribute/effective-models per hub, refreshed every 15 min</span>
+        </div>
+        <div id="ranking-hubs"></div>
+      </section>
+      <section class="card" aria-labelledby="h-ranking-method">
+        <div class="card-header"><div class="card-title-group"><h2 id="h-ranking-method">Method</h2></div></div>
+        <div id="ranking-method"></div>
+      </section>
     </section>
 
 <!-- ============ PRS ============ -->
