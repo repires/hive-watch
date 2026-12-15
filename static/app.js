@@ -1228,6 +1228,31 @@
       const apiVersions = [...new Set(mf2.hubs.map((r) => r.api_version).filter(Boolean))];
       const servedShas = [...new Set(mf2.hubs.map((r) => r.served_sha).filter(Boolean))];
       breakdown.appendChild(el("p", { class: "meta-text" }, "Hub API versions seen: " + (apiVersions.length ? apiVersions.join(", ") : "unknown") + " (served SHAs: " + (servedShas.length ? servedShas.slice(0, 6).join(", ") + (servedShas.length > 6 ? " +" + (servedShas.length - 6) + " more" : "") : "unknown") + "). Hubs without effective-models (older versions) show unavailable and are excluded from the floor-risk count; resolved_model/model_source fields are additive — older hubs ignore them."));
+      const pinsByHub = {};
+      mf2.hubs.forEach((r) => {
+        const e = pinsByHub[r.host] || (pinsByHub[r.host] = { host: r.host, name: r.name || r.host, accepted: r.accepted_top || [], pins: [] });
+        e.pins.push(r);
+      });
+      const pinChip = (r) => {
+        const short = String(r.model || "").replace(/^9router\//, "");
+        const cls = r.status === "ranked" ? "pill pill-green" : r.status === "insufficient" ? "pill pill-amber" : r.status === "absent" ? "pill pill-red" : "pill pill-muted";
+        const sym = r.status === "ranked" ? "✓" : r.status === "insufficient" ? "insufficient" : r.status === "absent" ? "absent" : "unavailable";
+        return el("span", { class: cls, title: r.model + " — " + r.status + " on this hub" }, short + " " + sym);
+      };
+      const pinsRows = Object.values(pinsByHub).sort((a, b) => String(a.name).localeCompare(String(b.name))).map((h2) => el("tr", {},
+        el("td", {}, h2.name),
+        el("td", {}, (h2.accepted || []).join(", ") || "—"),
+        el("td", {}, ...h2.pins.map(pinChip))));
+      breakdown.appendChild(el("div", {},
+        el("h3", {}, "Our pinned models vs what each connected hive ranks/accepts"),
+        el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Pinned models versus hub accepted models" },
+          el("table", { class: "data-table" },
+            el("thead", {}, el("tr", {},
+              el("th", { scope: "col" }, "Hive"),
+              el("th", { scope: "col" }, "Ranked/accepted here"),
+              el("th", { scope: "col" }, "Our pins on this hub"))),
+            el("tbody", {}, ...pinsRows)))));
+      breakdown.appendChild(el("p", { class: "meta-text" }, "Green = our pinned model is ranked on that hive. Amber/red = not ranked there — refused at contributor start once that hive enforces its floor. Keep pins to models ranked on the hives we connect to."));
     }
     const covStart = q.coverage_start ? fmtBucket(q.coverage_start, true) : "—";
     noteEl.textContent = "Deterministic measures only — hub terminal records, GitHub artifacts, and gateway logs; no AI evaluates agent output. Concluded = hub verdict/headless completion OR a verified GitHub artifact (matched PR, pr_opened event, or comment event). Inconclusive = hub idle exit (chrome_idle, exited without a conclusion) with no verified artifact. Relay-reported successes without a verified artifact are not counted as concluded. Fast-exit = under 120s. Comment verification uses the recent GitHub events feed (partial coverage: " + q.comment_events + " events). † window reaches before retained history (starts " + covStart + "). Coverage: " + q.hubs_ok + "/" + q.hubs_total + " hubs (" + q.hub_runs + " hub runs), " + q.local_runs + " local runs.";
