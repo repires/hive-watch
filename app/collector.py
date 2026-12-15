@@ -1291,6 +1291,77 @@ def _median(values: list[float]) -> float | None:
     return round((ordered[mid - 1] + ordered[mid]) / 2, 1)
 
 
+def roll_window_for(started_at: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
+    """Window around a relay container start where disconnect abandonments are churn."""
+    return (started_at - dt.timedelta(minutes=10), started_at + dt.timedelta(minutes=10))
+
+
+def omitted_revoked_hosts(known: dict[str, Any], subscribed_hosts: set) -> list[dict[str, Any]]:
+    """Revoked hubs no relay subscribes to anymore (dropped by the sync script)."""
+    return [known[h] for h in sorted(known) if h not in subscribed_hosts]
+
+
+def compute_pr_kpi(hub_runs: list[dict[str, Any]], roll_windows: list, *, now: dt.datetime, registry_names: dict[str, str] | None = None) -> dict[str, Any]:
+    """Verified PRs per distinct issue attempted, per model and per hub (hub records only).
+
+    Restart abandonments (outcome abandoned, disconnect cause, inside a
+    roll window around a relay container start) are excluded from every
+    rate and reported separately as self-inflicted churn. Models/hubs with
+    under 20 eligible runs get insufficient=True and rate=None.
+    """
+    def is_verified(r: dict[str, Any]) -> bool:
+        return str(r.get("pr_verified")).lower() == "true"
+
+    def is_churn(r: dict[str, Any], ts: dt.datetime) -> bool:
+        if str(r.get("outcome") or "") != "abandoned":
+            return False
+        if r.get("abandon_cause") not in (None, "", "disconnect"):
+            return False
+        return any((ts - start_ts).total_seconds() >= 0 and (end_ts - ts).total_seconds() >= 0 for start_ts, end_ts in roll_windows)
+
+    def group(rows: list[dict[str, Any]], keyfn) -> list[dict[str, Any]]:
+        groups: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            key = keyfn(r)
+            g = groups.setdefault(key, {"issues_set": set(), "runs": 0, "verified_prs": 0})
+            g["runs"] += 1
+            g["issues_set"].add((str(r.get("repo") or ""), r.get("number")))
+            if is_verified(r):
+                g["verified_prs"] += 1
+        out = []
+        for key in sorted(groups, key=lambda k: (-groups[k]["runs"], str(k))):
+            g = groups[key]
+            issues = len(g["issues_set"])
+            insufficient = 20 > g["runs"]
+            rate = None if insufficient or issues == 0 else round(g["verified_prs"] * 100.0 / issues, 1)
+            out.append({"key": key, "runs": g["runs"], "issues": issues, "verified_prs": g["verified_prs"], "rate": rate, "insufficient": insufficient})
+        return out
+
+    def window(cutoff: dt.datetime) -> dict[str, Any]:
+        eligible: list[dict[str, Any]] = []
+        churn: list[dict[str, Any]] = []
+        for r in hub_runs:
+            ts = parse_iso_utc(str(r.get("ts") or "")) if r.get("ts") else None
+            if ts is None or cutoff > ts:
+                continue
+            (churn if is_churn(r, ts) else eligible).append(r)
+        def totals_of(rows: list[dict[str, Any]]) -> dict[str, Any]:
+            issues = {(str(r.get("repo") or ""), r.get("number")) for r in rows}
+            verified = sum(1 for r in rows if is_verified(r))
+            return {"runs": len(rows), "issues": len(issues), "verified_prs": verified}
+        models = [{**{k: v for k, v in g.items() if k != "key"}, "model": g["key"]} for g in group(eligible, lambda r: str(r.get("model") or "(none)"))]
+        hubs = []
+        for g in group(eligible, lambda r: str(r.get("_hub_host") or "")):
+            hubs.append({**{k: v for k, v in g.items() if k != "key"}, "host": g["key"], "name": (registry_names or {}).get(g["key"]) or g["key"]})
+        churn_issues = sorted({f"{r.get('repo')}#{r.get('number')}" for r in churn if r.get("repo") and r.get("number") is not None})
+        return {"models": models, "hubs": hubs, "totals": totals_of(eligible), "churn_count": len(churn), "churn_issues": churn_issues}
+
+    return {
+        "24h": window(now - dt.timedelta(hours=24)),
+        "7d": window(now - dt.timedelta(days=7)),
+    }
+
+
 def compute_quality(
     local_runs: list[dict[str, Any]],
     hub_runs: list[dict[str, Any]],
@@ -1907,6 +1978,9 @@ class Collector:
         self._pol_total: int = 0
         self._hub_auth_at: float = 0.0
         self._hub_auth_revoked: list[dict[str, Any]] = []
+        self._hub_auth_known: dict[str, Any] = {}
+        self._relay_starts: dict[str, str] = {}
+        self._roll_windows: list[tuple[dt.datetime, dt.datetime]] = []
         self._last_refresh: float = 0.0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -2658,6 +2732,14 @@ class Collector:
             prs, prs_error = fut_prs.result()
 
         relays = [normalize_relay(r) for r in raw_relays]
+        for r in relays:
+            started_raw = str(r.get("started_at") or "")
+            started = parse_iso_utc(started_raw) if started_raw else None
+            if started is not None and self._relay_starts.get(str(r.get("name"))) != started_raw:
+                self._relay_starts[str(r.get("name"))] = started_raw
+                self._roll_windows.append(roll_window_for(started))
+        _cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=8)
+        self._roll_windows = [w for w in self._roll_windows if w[1] >= _cutoff][-500:]
         hub_urls = sorted(
             {
                 str(s.get("hive") or "").rstrip("/")
@@ -2682,6 +2764,13 @@ class Collector:
         unhealthy_hosts = [str(h.get("host") or "") for h in hives if not h.get("healthy")]
         relay_names = [str(r.get("session") or "") for r in raw_relays if r.get("session")]
         revoked_hubs, hub_auth_checked = self._check_hub_auth(relay_names, unhealthy_hosts)
+        for row in revoked_hubs:
+            self._hub_auth_known[row["host"]] = {
+                "host": row["host"],
+                "name": registry_names.get(row["host"]) or row["host"],
+                "samples": row["samples"],
+            }
+        _subscribed_hosts = {u.split("//", 1)[-1].split("/", 1)[0] for u in hub_urls}
         hub_auth = {
             "checked": hub_auth_checked,
             "revoked": [
@@ -2693,6 +2782,7 @@ class Collector:
                 }
                 for row in revoked_hubs
             ],
+            "omitted": omitted_revoked_hosts(self._hub_auth_known, _subscribed_hosts),
         }
 
         usage_rows = ninerouter.pop("_usage_rows", [])
@@ -2929,6 +3019,8 @@ class Collector:
             intervals=concurrency_intervals,
         )
 
+        pr_kpi = compute_pr_kpi(hub_runs, self._roll_windows, now=now_dt, registry_names=registry_names)
+
         def _floor_row(row: dict[str, Any]) -> dict[str, Any]:
             host = str(row.get("host") or "")
             pol = policies_by_host.get(host)
@@ -3006,6 +3098,7 @@ class Collector:
             "concurrency": concurrency,
             "quality": quality,
             "model_floor": model_floor,
+            "pr_kpi": pr_kpi,
             "hub_auth": hub_auth,
             "ninerouter": ninerouter,
             "relays": relay_summaries,

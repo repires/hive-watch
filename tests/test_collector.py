@@ -22,8 +22,11 @@ from app.collector import (
     build_usage_index,
     attribute_task_models,
     compute_concurrency,
+    compute_pr_kpi,
     compute_quality,
     compute_work_done,
+    omitted_revoked_hosts,
+    roll_window_for,
     merge_model_failures,
     natural_key,
     normalize_relay,
@@ -639,7 +642,8 @@ class TestUsageIndexAndSnapshotShape(unittest.TestCase):
         self.assertEqual(snap["sources"]["hub_runs"], "skipped")
         self.assertEqual(snap["sources"]["effective_models"], "skipped")
         self.assertEqual(snap["sources"]["hub_auth"], "unknown")
-        self.assertEqual(snap["hub_auth"], {"checked": False, "revoked": []})
+        self.assertEqual(snap["hub_auth"], {"checked": False, "revoked": [], "omitted": []})
+        self.assertEqual(set(snap["pr_kpi"]), {"24h", "7d"})
         self.assertEqual(set(snap["model_floor"]), {"models", "hubs_ok", "hubs_total", "hubs"})
         self.assertEqual(snap["model_floor"]["models"], ["9router/hive-free"])
         self.assertEqual(set(snap["quality"]["windows"]), {"today", "24h", "7d", "30d", "60d", "all"})
@@ -1332,6 +1336,64 @@ class TestEffectiveModels(unittest.TestCase):
             rows2 = collector._fetch_effective_models(["https://school.example"], ["anthropic/claude-opus-5.5"])
             self.assertEqual(rows2[0]["status"], "ranked")
             self.assertEqual(urlopen.call_count, 4)
+
+
+class TestPrKpi(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 15, 18, 0, tzinfo=dt.timezone.utc)
+
+    def _run(self, ts, model="m-a", repo="o/a", number=1, outcome="completed", pr_verified=None, cause=None, host="h1.example"):
+        return {"ts": ts, "model": model, "repo": repo, "number": number, "outcome": outcome,
+                "pr_verified": pr_verified, "abandon_cause": cause, "_hub_host": host}
+
+    def test_kpi_counts_distinct_issues_and_verified(self) -> None:
+        runs = [
+            self._run("2026-12-15T10:00:00Z", pr_verified="true"),
+            self._run("2026-12-15T11:00:00Z"),  # same issue again
+            self._run("2026-12-15T12:00:00Z", number=2),
+            self._run("2026-12-10T10:00:00Z", number=9),  # 7d only
+        ]
+        kpi = compute_pr_kpi(runs, [], now=self.NOW)
+        m24 = {m["model"]: m for m in kpi["24h"]["models"]}
+        self.assertEqual(m24["m-a"]["runs"], 3)
+        self.assertEqual(m24["m-a"]["issues"], 2)
+        self.assertEqual(m24["m-a"]["verified_prs"], 1)
+        self.assertIsNone(m24["m-a"]["rate"])  # under 20 eligible runs
+        self.assertTrue(m24["m-a"]["insufficient"])
+        m7 = {m["model"]: m for m in kpi["7d"]["models"]}
+        self.assertEqual(m7["m-a"]["issues"], 3)
+        hubs24 = {h["host"]: h for h in kpi["24h"]["hubs"]}
+        self.assertEqual(hubs24["h1.example"]["issues"], 2)
+        self.assertEqual(kpi["24h"]["totals"]["verified_prs"], 1)
+
+    def test_kpi_rate_at_threshold(self) -> None:
+        runs = [self._run("2026-12-15T10:00:00Z", number=i + 1, pr_verified="true" if i == 0 else None) for i in range(20)]
+        kpi = compute_pr_kpi(runs, [], now=self.NOW)
+        m = kpi["24h"]["models"][0]
+        self.assertFalse(m["insufficient"])
+        self.assertEqual(m["rate"], 5.0)
+
+    def test_churn_abandonment_in_roll_window_excluded(self) -> None:
+        start = dt.datetime(2026, 12, 15, 16, 5, tzinfo=dt.timezone.utc)
+        windows = [roll_window_for(start)]
+        runs = [
+            self._run("2026-12-15T16:07:00Z", outcome="abandoned", cause="disconnect", number=7),
+            self._run("2026-12-15T10:00:00Z", outcome="abandoned", cause="disconnect", number=8),
+            self._run("2026-12-15T16:06:00Z", outcome="abandoned", cause="hub_restart", number=9),
+            self._run("2026-12-15T12:00:00Z", number=1),
+        ]
+        kpi = compute_pr_kpi(runs, windows, now=self.NOW)
+        w = kpi["24h"]
+        self.assertEqual(w["churn_count"], 1)
+        self.assertEqual(w["churn_issues"], ["o/a#7"])
+        m = {x["model"]: x for x in w["models"]}
+        self.assertEqual(m["m-a"]["runs"], 3)  # out-of-window + other-cause abandonments stay eligible
+
+    def test_omitted_revoked_hosts(self) -> None:
+        known = {"k.example": {"host": "k.example", "name": "K Hive", "samples": 5},
+                 "x.example": {"host": "x.example", "name": "X Hive", "samples": 2}}
+        out = omitted_revoked_hosts(known, {"x.example"})
+        self.assertEqual([r["host"] for r in out], ["k.example"])
+        self.assertEqual(omitted_revoked_hosts(known, {"k.example", "x.example"}), [])
 
 
 class TestHubModelPolicy(unittest.TestCase):

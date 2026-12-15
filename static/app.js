@@ -170,6 +170,42 @@
       : d.toLocaleDateString([], { month: "short", day: "numeric" });
   }
 
+  function renderPrKpi(snap) {
+    const panel = document.querySelector('[data-panel="overview"]');
+    if (!panel) return;
+    let card = document.getElementById("pr-kpi-card");
+    if (!card) {
+      card = el("section", { class: "card", id: "pr-kpi-card", "aria-labelledby": "h-pr-kpi" },
+        el("div", { class: "card-header" },
+          el("div", { class: "card-title-group" },
+            el("h2", { id: "h-pr-kpi" }, "Verified PRs per issue attempted"),
+            el("span", { class: "meta-text" }, "primary metric · hub run records only · restart abandonments excluded"))),
+        el("div", { id: "pr-kpi-body" }));
+      panel.insertBefore(card, panel.querySelector(".kpi-grid"));
+    }
+    const body = document.getElementById("pr-kpi-body");
+    body.replaceChildren();
+    const kpi = snap.pr_kpi || null;
+    if (!kpi) {
+      body.appendChild(el("p", { class: "meta-text" }, "No hub run data yet."));
+      return;
+    }
+    for (const win of ["24h", "7d"]) {
+      const w = kpi[win] || {};
+      const t = w.totals || {};
+      const rate = t.issues ? (t.verified_prs * 100 / t.issues).toFixed(1) + "%" : "insufficient data";
+      body.appendChild(el("div", { style: "display:flex;gap:8px;flex-wrap:wrap;align-items:baseline" },
+        el("span", { class: "pill pill-muted mono" }, win),
+        el("strong", {}, `${t.verified_prs ?? 0} verified PRs / ${t.issues ?? 0} distinct issues (${rate})`),
+        el("span", { class: "meta-text" }, `${t.runs ?? 0} eligible runs · ${w.churn_count ?? 0} restart abandonments excluded`)));
+      if ((w.churn_issues || []).length) {
+        const shown = w.churn_issues.slice(0, 8).join(", ");
+        body.appendChild(el("p", { class: "meta-text" }, `Churn-held issues (${w.churn_issues.length}): ${shown}${w.churn_issues.length > 8 ? " +" + (w.churn_issues.length - 8) + " more" : ""}`));
+      }
+    }
+    body.appendChild(el("p", { class: "meta-text" }, "Detail per model and per hub: Effectiveness tab. Rates need 20+ eligible runs; restart abandonments inside roll windows never count against a model."));
+  }
+
   function renderKPIs(snap) {
     const s = snap.summary;
     const nr = snap.ninerouter;
@@ -240,10 +276,10 @@
       $("kpi-prs").textContent = `${wd.tasks_ok} tasks · ${wd.prs_total} PRs`;
       setPill(
         $("kpi-tasks-ratio"),
-        wd.task_rate !== null ? `${wd.task_rate}% ok` : `${wd.tasks_ok} ok`,
-        taskRateTone(wd.task_rate)
+        `${wd.tasks_ok} ok · ${wd.tasks_fail} fail`,
+        wd.tasks_fail ? "amber" : "green"
       );
-      $("kpi-tasks-ratio").title = `${wd.tasks_total} tasks in window · green ≥75%, amber 50–74%, red <50%`;
+      $("kpi-tasks-ratio").title = `${wd.tasks_total} tasks in window (local relay logs only; hub run records are the primary metric — see Verified PRs per issue)`;
       $("kpi-prs-sub").textContent = `${wd.prs_open} open · ${wd.prs_merged} merged · ${formatCompact(wd.llm_requests)} LLM reqs`;
     } else {
       $("kpi-prs").textContent = `${s.prs_open} open`;
@@ -418,7 +454,6 @@
       const m = wd[item.key];
       if (!m) continue;
       const selected = state.window === item.key;
-      const rateTone = taskRateTone(m.task_rate);
       const tr = el("tr", {
         class: `clickable${selected ? " row-selected" : ""}`,
         onclick: () => setWindow(item.key),
@@ -429,7 +464,7 @@
           " / ",
           el("span", { style: m.tasks_fail ? "color:var(--red)" : "color:var(--text-muted)" }, String(m.tasks_fail))
         ),
-        el("td", {}, el("span", { class: `pill pill-${rateTone} mono` }, m.task_rate !== null ? `${m.task_rate}%` : "—")),
+        el("td", {}, el("span", { class: "pill pill-muted mono", title: "Local relay-log rate only — hub records are the primary metric (Verified PRs per issue)" }, "local only")),
         el("td", { class: "mono", style: "font-weight:600" }, String(m.prs_total)),
         el("td", { class: "col-optional" },
           el("div", { style: "display:flex;gap:5px;flex-wrap:wrap" },
@@ -459,9 +494,9 @@
     }
     const windowish = attribution === "window" || scope === "window";
     const sourceNote = attribution === "exact"
-      ? "exact relay key"
+      ? "pinned (requested): gateway calls under this relay's pinned key — the requested model, not proof of which model answered"
       : attribution === "resolved"
-        ? (windowish ? "resolved model reported by relay/hub; call counts are shared-pool window totals" : "resolved model reported by relay/hub")
+        ? (windowish ? "resolved model reported by relay/hub (pinned (requested)); call counts are shared-pool window totals" : "resolved model reported by relay/hub (pinned (requested))")
         : attribution === "window"
           ? "declared combo first; shared 9Router pool calls during this window (not relay-exclusive)"
           : "";
@@ -738,7 +773,7 @@
 
     const dl = el("dl", { class: "kv-list" },
       el("dt", {}, "Backend"), el("dd", {}, `${relay.backend} · ${relay.provider || "—"}`),
-      el("dt", {}, "Model"), el("dd", { class: "mono" }, relay.model || "—"),
+      el("dt", {}, "Pinned model (requested)"), el("dd", { class: "mono" }, relay.model || "—"),
       el("dt", {}, "State"), el("dd", {}, relay.state_label),
       el("dt", {}, "Hives Ready"), el("dd", { class: "mono" }, `${relay.hives_ready}/${relay.hives_total}`),
       el("dt", {}, "Subagents running"), el("dd", { class: "mono" }, String(relay.subagents))
@@ -775,7 +810,7 @@
     if (relay.task && relay.task.primary_model) {
       const modeTag = relay.task.model_attribution === "resolved"
         ? (relay.task.model_scope === "window" ? "resolved model (pool-wide window counts)" : "resolved model")
-        : relay.task.model_attribution === "exact" ? "exact relay key" : "shared pool window";
+        : relay.task.model_attribution === "exact" ? "pinned (requested)" : "shared pool window";
       dl.appendChild(el("dt", {}, "Task Model(s)"));
       const mList = (relay.task.models || []).length
         ? relay.task.models.map((m) => `${m.id} (${m.calls})`).join(", ")
@@ -1044,6 +1079,11 @@
       const names = revokedAuth.slice(0, 3).map((r) => r.name || r.host).join(", ");
       items.push({ tone: "amber", text: "Registration token rejected by " + revokedAuth.length + " hub(s): " + names + (revokedAuth.length > 3 ? " +" + (revokedAuth.length - 3) + " more" : "") + " — known revoked pending model decision; relays degraded there (see Fleet)", action: () => setTab("fleet") });
     }
+    const omittedAuth = (((snap.hub_auth || {}).omitted) || []);
+    if (omittedAuth.length) {
+      const names = omittedAuth.slice(0, 3).map((r) => r.name || r.host).join(", ");
+      items.push({ tone: "amber", text: "Revoked hub(s) omitted from all relays by sync script: " + names + (omittedAuth.length > 3 ? " +" + (omittedAuth.length - 3) + " more" : "") + " — not connecting there; re-add only if the token is reissued", action: () => setTab("fleet") });
+    }
     if (!nr.healthy) {
       items.push({ tone: "red", text: `9Router gateway unreachable (${nr.status || "unknown"})`, action: () => setTab("models") });
     }
@@ -1059,8 +1099,11 @@
       items.push({ tone: "amber", text: `${needs} PR(s) need attention (labelled)`, action: () => setTab("prs") });
     }
     const wd24 = (snap.work_done || {})["24h"];
-    if (wd24 && wd24.tasks_total >= 20 && wd24.task_rate !== null && wd24.task_rate < 75) {
-      items.push({ tone: "amber", text: `24h task success ${wd24.task_rate}% — ${wd24.tasks_fail} failures`, action: () => { setTab("work"); setTaskFilter("failure"); } });
+    const hub24w = ((snap.pr_kpi || {})["24h"] || {});
+    const hub24 = ((hub24w.totals || {}).runs || 0) + (hub24w.churn_count || 0);
+    const local24 = wd24 ? (wd24.tasks_total || 0) : 0;
+    if (wd24 && hub24 > 0 && local24 > 0 && (local24 > 2 * hub24 || hub24 > 2 * local24)) {
+      items.push({ tone: "amber", text: `Local and hub 24h run counts diverge (${local24} local vs ${hub24} hub) — local relay history may be incomplete after recreates; hub records are primary`, action: () => setTab("effectiveness") });
     }
     const q24 = (((snap.quality || {}).windows || {})["24h"]) || null;
     if (q24 && q24.runs >= 10 && q24.inconclusive_rate >= 30) {
@@ -1261,6 +1304,39 @@
         "No token data"));
       culBlock.appendChild(culTable("Top repos by non-concluded runs", cohortHeads, cohortRows(cul.top_repos), "No repo data"));
       breakdown.appendChild(culBlock);
+    }
+    const prKpi = snap.pr_kpi || null;
+    if (prKpi) {
+      const rateCell = (r) => r.insufficient ? el("span", { class: "pill pill-muted mono" }, `insufficient data (${r.runs} runs)`) : el("span", { class: `pill mono ${r.rate === 0 ? "pill-red" : "pill-green"}` }, `${r.rate}%`);
+      const kpiTable = (title, rows, firstHead, firstVal) => {
+        if (!rows.length) return null;
+        return el("div", {},
+          el("h3", {}, title),
+          el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": title },
+            el("table", { class: "data-table" },
+              el("thead", {}, el("tr", {},
+                el("th", { scope: "col" }, firstHead),
+                el("th", { scope: "col", class: "num" }, "Eligible runs"),
+                el("th", { scope: "col", class: "num" }, "Distinct issues"),
+                el("th", { scope: "col", class: "num" }, "Verified PRs"),
+                el("th", { scope: "col" }, "PRs / issue"))),
+              el("tbody", {}, ...rows.map((r) => el("tr", {},
+                el("td", { class: "mono" }, firstVal(r)),
+                el("td", { class: "num mono" }, String(r.runs)),
+                el("td", { class: "num mono" }, String(r.issues)),
+                el("td", { class: "num mono" }, String(r.verified_prs)),
+                el("td", {}, rateCell(r))))))));
+      };
+      for (const win of ["24h", "7d"]) {
+        const w = prKpi[win] || {};
+        breakdown.appendChild(el("div", {},
+          el("h3", {}, `Verified PRs per issue — ${win} (hub records only)`),
+          el("p", { class: "meta-text" }, `${w.totals?.verified_prs ?? 0} verified PRs / ${w.totals?.issues ?? 0} distinct issues · ${w.totals?.runs ?? 0} eligible runs · ${w.churn_count ?? 0} restart abandonments excluded as self-inflicted churn${(w.churn_issues || []).length ? " (held: " + w.churn_issues.slice(0, 10).join(", ") + (w.churn_issues.length > 10 ? " +" + (w.churn_issues.length - 10) + " more" : "") + ")" : ""}`)));
+        const mt = kpiTable(`By model (${win})`, w.models || [], "Pinned model (requested)", (r) => String(r.model || "").replace(/^9router\//, ""));
+        if (mt) breakdown.appendChild(mt);
+        const ht = kpiTable(`By hub (${win})`, w.hubs || [], "Hive", (r) => r.name || r.host);
+        if (ht) breakdown.appendChild(ht);
+      }
     }
     const mf2 = snap.model_floor || null;
     if (mf2 && (mf2.hubs || []).length) {
@@ -1933,6 +2009,7 @@
     if (!snap) return;
     const activeKey = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fkey : null;
     memo("kpis", [snap.summary, snap.ninerouter, snap.work_done, snap.prs, snap.tasks, snap.generated_at, state.window], () => renderKPIs(snap));
+    memo("prkpi", [snap.pr_kpi], () => renderPrKpi(snap));
     memo("attention", [snap.summary, snap.relays, snap.hives, snap.prs, snap.ninerouter, snap.work_done, snap.quality, snap.model_floor, snap.hub_auth, snap.generated_at], () => renderAttention(snap));
     memo("spark", [snap.tasks, state.window], () => renderSpark(snap));
     memo("concurrency", [snap.concurrency, state.window], () => renderConcurrency(snap));
