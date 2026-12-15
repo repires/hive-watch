@@ -1682,3 +1682,17 @@ class TestHubApiBase(unittest.TestCase):
         self.assertEqual(hub_api_base("ws://172.17.0.1:3601/contribute"), "http://172.17.0.1:3601")
         self.assertEqual(hub_api_base("wss://school.tunaos.org/contribute/"), "https://school.tunaos.org")
         self.assertEqual(hub_api_base("https://reef.tunaos.org/"), "https://reef.tunaos.org")
+
+
+class TestKpiRateClamp(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 15, 18, 0, tzinfo=dt.timezone.utc)
+
+    def test_repeat_verified_issue_counts_once(self) -> None:
+        runs = [{"ts": "2026-12-15T10:00:00Z", "model": "m", "repo": "o/a", "number": 1 if i < 3 else i, "outcome": "completed",
+                 "pr_verified": "true" if i < 3 else None, "_hub_host": "h"} for i in range(20)]
+        m = compute_pr_kpi(runs, [], now=self.NOW)["24h"]["models"][0]
+        self.assertEqual(m["issues"], 18)
+        self.assertEqual(m["verified_prs"], 3)
+        self.assertEqual(m["verified_issues"], 1)
+        self.assertEqual(m["rate"], round(100 / 18, 1))
+        self.assertEqual(m["ci95"], list(wilson_ci(1, 18)))

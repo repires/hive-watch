@@ -1488,19 +1488,22 @@ def compute_pr_kpi(
         groups: dict[str, dict[str, Any]] = {}
         for r in rows:
             key = keyfn(r)
-            g = groups.setdefault(key, {"issues_set": set(), "runs": 0, "verified_prs": 0})
+            g = groups.setdefault(key, {"issues_set": set(), "verified_set": set(), "runs": 0, "verified_prs": 0})
             g["runs"] += 1
-            g["issues_set"].add((str(r.get("repo") or ""), r.get("number")))
+            issue = (str(r.get("repo") or ""), r.get("number"))
+            g["issues_set"].add(issue)
             if is_verified(r):
                 g["verified_prs"] += 1
+                g["verified_set"].add(issue)
         out = []
         for key in sorted(groups, key=lambda k: (-groups[k]["runs"], str(k))):
             g = groups[key]
             issues = len(g["issues_set"])
             insufficient = 20 > g["runs"]
-            rate = None if insufficient or issues == 0 else round(g["verified_prs"] * 100.0 / issues, 1)
-            ci = wilson_ci(min(g["verified_prs"], issues), issues)
-            out.append({"key": key, "runs": g["runs"], "issues": issues, "verified_prs": g["verified_prs"], "rate": rate, "insufficient": insufficient, "ci95": list(ci) if ci else None})
+            verified_issues = len(g["verified_set"])  # rate = issues with >=1 verified PR / issues (never over 100%)
+            rate = None if insufficient or issues == 0 else round(verified_issues * 100.0 / issues, 1)
+            ci = wilson_ci(verified_issues, issues)
+            out.append({"key": key, "runs": g["runs"], "issues": issues, "verified_prs": g["verified_prs"], "verified_issues": verified_issues, "rate": rate, "insufficient": insufficient, "ci95": list(ci) if ci else None})
         return out
 
     def window(cutoff: dt.datetime) -> dict[str, Any]:
@@ -1514,7 +1517,8 @@ def compute_pr_kpi(
         def totals_of(rows: list[dict[str, Any]]) -> dict[str, Any]:
             issues = {(str(r.get("repo") or ""), r.get("number")) for r in rows}
             verified = sum(1 for r in rows if is_verified(r))
-            return {"runs": len(rows), "issues": len(issues), "verified_prs": verified}
+            verified_issues = len({(str(r.get("repo") or ""), r.get("number")) for r in rows if is_verified(r)})
+            return {"runs": len(rows), "issues": len(issues), "verified_prs": verified, "verified_issues": verified_issues}
         models = [{**{k: v for k, v in g.items() if k != "key"}, "model": g["key"]} for g in group(eligible, lambda r: str(r.get("model") or "(none)"))]
         truncated_hubs = []
         for host in sorted(capped_since):
@@ -2962,6 +2966,7 @@ class Collector:
                 "samples": row["samples"],
             }
         _subscribed_hosts = {u.split("//", 1)[-1].split("/", 1)[0] for u in hub_urls}
+        _plan_for_auth = load_hub_plan(self.config.hub_plan_path) if self.config.hub_plan_path else None
         hub_auth = {
             "checked": hub_auth_checked,
             "revoked": [
@@ -2973,7 +2978,11 @@ class Collector:
                 }
                 for row in revoked_hubs
             ],
-            "omitted": omitted_revoked_hosts(self._hub_auth_known, _subscribed_hosts),
+            "omitted": (
+                [{"host": x["host"], "name": x["name"], "reason": x["reason"]} for x in excluded_hub_rows(_plan_for_auth, relays, registry_names)]
+                if _plan_for_auth
+                else omitted_revoked_hosts(self._hub_auth_known, _subscribed_hosts)
+            ),  # the sync script's durable plan wins; the in-memory set is the fallback only
         }
 
         usage_rows = ninerouter.pop("_usage_rows", [])

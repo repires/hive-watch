@@ -193,7 +193,7 @@
     for (const win of ["24h", "7d"]) {
       const w = kpi[win] || {};
       const t = w.totals || {};
-      const rate = (t.runs || 0) >= 20 && t.issues ? (t.verified_prs * 100 / t.issues).toFixed(1) + "%" : `insufficient data, ${t.runs ?? 0} runs`;
+      const rate = (t.runs || 0) >= 20 && t.issues ? ((t.verified_issues ?? t.verified_prs) * 100 / t.issues).toFixed(1) + "% of issues got a verified PR" : `insufficient data, ${t.runs ?? 0} runs`;
       body.appendChild(el("div", { style: "display:flex;gap:8px;flex-wrap:wrap;align-items:baseline" },
         el("span", { class: "pill pill-muted mono" }, win),
         el("strong", {}, `${t.verified_prs ?? 0} verified PRs / ${t.issues ?? 0} distinct issues (${rate})`),
@@ -1322,7 +1322,7 @@
                 el("th", { scope: "col", class: "num" }, "Eligible runs"),
                 el("th", { scope: "col", class: "num" }, "Distinct issues"),
                 el("th", { scope: "col", class: "num" }, "Verified PRs"),
-                el("th", { scope: "col" }, "PRs / issue"))),
+                el("th", { scope: "col" }, "Issues with verified PR"))),
               el("tbody", {}, ...rows.map((r) => el("tr", {},
                 el("td", { class: "mono" }, firstVal(r)),
                 el("td", { class: "num mono" }, String(r.runs)),
@@ -2061,11 +2061,11 @@
         el("thead", {}, el("tr", {}, ...heads.map((h, i) => el("th", { scope: "col", class: i === 0 || i >= heads.length - 2 ? "" : "num" }, h)))),
         el("tbody", {}, ...rows)));
     const w = ((tb.kpi || {})["7d"]) || {};
-    body.appendChild(el("h3", {}, `Live test hive (issues in ${(tb.repos || []).join(", ") || "—"}) — 7d`));
+    body.appendChild(el("h3", {}, `Instrument 1 — live test hive (hub + relay path, issues in ${(tb.repos || []).join(", ") || "—"}) — 7d`));
     const t = w.totals || {};
     body.appendChild(el("p", { class: "meta-text" }, `${t.verified_prs ?? 0} verified PRs / ${t.issues ?? 0} distinct issues · ${t.runs ?? 0} eligible runs · ${w.churn_count ?? 0} restart abandonments excluded`));
     if ((w.models || []).length) {
-      body.appendChild(table("Testbed hive by model", ["Pinned model", "Eligible runs", "Distinct issues", "Verified PRs", "PRs / issue", "95% interval"],
+      body.appendChild(table("Testbed hive by model", ["Pinned model", "Eligible runs", "Distinct issues", "Verified PRs", "Issues with verified PR", "95% interval"],
         w.models.map((r) => el("tr", {},
           el("td", { class: "mono" }, String(r.model || "").replace(/^9router\//, "")),
           el("td", { class: "num mono" }, String(r.runs)),
@@ -2077,7 +2077,7 @@
       body.appendChild(el("p", { class: "meta-text" }, "No runs on the test hive yet."));
     }
     const off = tb.offline;
-    body.appendChild(el("h3", {}, "Offline benchmark — fail-to-pass on merged Hive v6 fixes"));
+    body.appendChild(el("h3", {}, "Instrument 2 — offline benchmark (omp driven directly, no relay) — fail-to-pass on merged Hive v6 fixes"));
     if (off && (off.models || []).length) {
       body.appendChild(el("p", { class: "meta-text" }, `${off.suite || "suite"} · ${off.tasks ?? "?"} validated tasks · hidden tests from the merged PR decide · rate-limit and gateway errors are excluded, not scored · generated ${String(off.generated_at || "").replace("T", " ").slice(0, 16)}Z`));
       body.appendChild(table("Offline benchmark by model", ["Model", "Attempts", "Resolved", "Tasks", "Excluded (infra)", "Resolve rate", "95% interval"],
@@ -2092,7 +2092,7 @@
     } else {
       body.appendChild(el("p", { class: "meta-text" }, "No offline benchmark results yet."));
     }
-    body.appendChild(el("p", { class: "meta-text" }, "Testbed runs are excluded from the production KPI. The test hive runs on a separate copy of the Hive code (not a hivecommons repo), so nothing here reaches the maintainers."));
+    body.appendChild(el("p", { class: "meta-text" }, "The two instruments measure different things (live hub/relay path vs a bare agent on hidden tests); compare models within one instrument, never across. Rates exclude infrastructure failures, so a model that loses many runs to rate limits is measured on fewer attempts (see Excluded). Testbed runs are excluded from the production KPI. The test hive runs on a separate copy of the Hive code (not a hivecommons repo), so nothing here reaches the maintainers."));
   }
 
   function renderAll() {

@@ -156,7 +156,7 @@ def cmd_report(a) -> None:
     (DATA / "bench-summary.json").write_text(json.dumps(payload, indent=1))
     for s in summary:
         rate = "insufficient" if s["insufficient"] else f"{s['rate']}%"
-        print(f"{s['model'][:55]:55} n={s['attempts']:3} resolved={s['resolved']:3} {rate:>12} ci95={s['ci95']} {s['outcomes']}")
+        print(f"{s['model'][:55]:55} n={s['attempts']:3} resolved={s['resolved']:3} {rate:>12} ci95={s['ci95']} {s['outcomes']} excluded_infra={s.get('excluded_infra') or {}}")
 
 
 def main() -> None:

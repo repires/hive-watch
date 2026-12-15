@@ -81,7 +81,9 @@ export AGENT_SECS=$(( $(date +%s) - START ))
 git diff -- . ':(exclude)*_test.go' >/out/agent.diff
 export DIFF_LINES=$(grep -cE '^[+-][^+-]' /out/agent.diff || true)
 # Provider quota/rate-limit exits are infrastructure, not the model: excluded from scoring.
-if [ "$RC" != 0 ] && [ "$RC" != 124 ] && grep -qE '\[429\]|Too Many Requests|Rate limit exceeded|free-models-per-day' /out/omp.log; then
+# rc!=0 (incl. a timeout spent retrying with no diff) after rate-limit errors = infrastructure.
+# A timeout that produced a diff is still graded.
+if [ "$RC" != 0 ] && { [ "$RC" != 124 ] || [ "$DIFF_LINES" = 0 ]; } && grep -qE '\[429\]|Too Many Requests|Rate limit exceeded|free-models-per-day' /out/omp.log; then
   result rate_limited "provider rate limit or quota ended the run (rc=$RC)"
 fi
 if [ "$RC" != 0 ] && [ "$RC" != 124 ] && grep -qE '\[404\]: 404 page not found|model.*not found' /out/omp.log; then
