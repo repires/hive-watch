@@ -34,13 +34,16 @@ New: `quality` — `{coverage_start, coverage_end, hub_runs, local_runs, matched
 
 New: `model_floor` — `{models: [declared relay models], hubs_ok, hubs_total, hubs: [{host, name, model, status (ranked|insufficient|absent), rank, score, merged_prs, runs, verified_pr_run_rate, nothing_to_ship_rate, setup_reliability, accepted_top}]}` from each subscribed hub's effective-models ranking, throttled to 2 minutes.
 
-New: `model_ranking` — cross-hub model ranking, refreshed every 15 min in a background thread (`MODEL_RANKING=false` turns it off; `MODEL_RANKING_INTERVAL`, `MODEL_RANKING_TIMEOUT`, `PRICE_LIST_URL`). The collector reads `/api/contribute/effective-models` from every host in the Hive registry plus every hub our relays subscribe to (private test hubs excluded), sums each canonical model's rows over all contributors, and reports `{generated_at, method, hubs_ok, hubs_total, hubs: [{host, name, ok, error, models, runs, window, runs_since}], models: [...]}`. Per model:
+New: `model_ranking` — cross-hub model ranking, refreshed every 15 min in a background thread (`MODEL_RANKING=false` turns it off; `MODEL_RANKING_INTERVAL`, `MODEL_RANKING_TIMEOUT`, `PRICE_LIST_URL`). The collector reads `/api/contribute/effective-models?window=all` (each hub's full history) from every host in the Hive registry plus every hub our relays subscribe to (private test hubs excluded), sums each canonical model's rows over all contributors, and reports `{generated_at, method, hubs_ok, hubs_total, hubs: [{host, name, ok, error, models, runs, window, runs_since}], models: [...]}`. Per model:
 - `yield_rate` is verified-PR runs ÷ runs.
 - `merge_rate` is merged ÷ (merged + closed unmerged).
 - `success_rate` is yield × merge rate, the expected merged PR per run. `ci95` multiplies the Wilson bounds of the two rates.
 - `rank` orders models by the lower bound of `ci95`. `tie_with_above` is set when a model's interval overlaps the row above.
-- `tier` is A from 45%, B from 30%, C from 15%, and D below that. A model needs 20+ runs and 10+ decided PRs for a tier, unless its whole interval is already below C.
-- `tokens_per_run` comes from runs that reported usage.
+- Every attributed model with runs gets a `rank`; thin samples sink on their own. `confidence` is `high` (20+ runs and 10+ decided PRs, or the whole interval already below tier C) or `low`.
+- `tier` is A from 45%, B from 30%, C from 15%, and D below that, for high-confidence rows only.
+- `merge_rank` ranks every model with decided PRs by the lower bound of merge rate, including a hive's own agents that have no contributor runs.
+- Spelling variants are folded: a trailing dot, `-free` and `-contributor` suffixes.
+- `tokens_per_run` comes from runs that reported usage (only omp runs report tokens to hubs). Where no hub has any, our own relays' runs fill it, and `tokens_source` says which.
 - `cost_per_run_usd` and `cost_per_merged_usd` use list prices from the OpenRouter price list. The input share is measured from our runs, and no cache discount is applied, so both are upper bounds. `hub_cost_per_merged_usd` is set where a hub reports cost.
 - `pareto` marks the cost/quality frontier.
 - Hub buckets that are not a model (`unknown`, `router-alias-unresolved`, and combo aliases such as `hive-free`) carry `unattributed: true` and are never ranked.

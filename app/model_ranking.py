@@ -52,11 +52,13 @@ _SUM_FIELDS = (
     "reverted_14d",
     "revert_eligible_14d",
     "distinct_contributors",
+    "maintainer_edited_prs",
+    "maintainer_edit_samples",
 )
 
 # Hub buckets that are not a model: runs whose model the hub could not
 # attribute, and router combo aliases (one name for a pool of models).
-PSEUDO_MODELS = frozenset({"", "unknown", "none", "null", "model-source-unknown", "router-alias-unresolved"})
+PSEUDO_MODELS = frozenset({"", "hive", "unknown", "none", "null", "model-source-unknown", "router-alias-unresolved"})
 
 
 def is_pseudo_model(key: str, aliases: Iterable[str] = ()) -> bool:
@@ -91,7 +93,15 @@ def canonical_model(name: str) -> str:
     s = s.rsplit("/", 1)[-1]
     s = s.replace("_", "-")
     s = re.sub(r"-{2,}", "-", s)
-    return s.strip("-")
+    s = s.strip("-.")
+    # Hub labels for one setup, not a different model.
+    for suffix in ("-contributor",):
+        if s.endswith(suffix) and len(s) > len(suffix):
+            s = s[: -len(suffix)]
+    # A free route of a model is the same weights (muse-ember-1.1-free).
+    if s.endswith("-free") and len(s) > 5:
+        s = s[: -len("-free")]
+    return s
 
 
 def is_local_model(name: str) -> bool:
@@ -187,6 +197,8 @@ def aggregate(hub_payloads: dict[str, dict[str, Any]]) -> dict[str, dict[str, An
                     "hub_cost_merged": 0.0,
                     "claim_minutes_weighted": 0.0,
                     "claim_minutes_weight": 0.0,
+                    "review_rounds_weighted": 0.0,
+                    "review_rounds_weight": 0.0,
                     **{f: 0.0 for f in _SUM_FIELDS},
                 },
             )
@@ -204,6 +216,10 @@ def aggregate(hub_payloads: dict[str, dict[str, Any]]) -> dict[str, dict[str, An
             if hub_cost is not None and _num(r.get("merged_prs")) > 0:
                 g["hub_cost_usd"] += _num(hub_cost) * _num(r.get("merged_prs"))
                 g["hub_cost_merged"] += _num(r.get("merged_prs"))
+            rr = r.get("avg_review_rounds")
+            if rr is not None and _num(r.get("merged_prs")) > 0:
+                g["review_rounds_weighted"] += _num(rr) * _num(r.get("merged_prs"))
+                g["review_rounds_weight"] += _num(r.get("merged_prs"))
             mins = r.get("median_claim_to_pr_minutes")
             if mins is not None and _num(r.get("prs")) > 0:
                 g["claim_minutes_weighted"] += _num(mins) * _num(r.get("prs"))
@@ -237,7 +253,12 @@ def rank_models(
     min_runs: int = MIN_RUNS,
     min_decided: int = MIN_DECIDED_PRS,
     combo_aliases: Iterable[str] = (),
+    own_usage: dict[str, tuple[float, int]] | None = None,
 ) -> list[dict[str, Any]]:
+    """Rank ``agg``. ``own_usage`` maps a canonical model to (tokens, runs)
+    from our own relays' runs; it fills tokens per run where no hub row
+    reported usage (only omp runs report tokens to hubs)."""
+    own_usage = own_usage or {}
     price_index = price_index or {}
     combo_aliases = [canonical_model(a) for a in combo_aliases or ()]
     share = input_share if input_share is not None and 0 < input_share < 1 else DEFAULT_INPUT_SHARE
@@ -263,9 +284,23 @@ def rank_models(
         # Few decided PRs still rank when the interval is already below tier C
         # (hundreds of runs, almost no PRs): "clearly bad" is a result too.
         clearly_low = s_ci is not None and s_ci[1] < TIER_CUTOFFS[-1][1]
-        insufficient = pseudo or runs < min_runs or success is None or (decided < min_decided and not clearly_low)
+        high = not pseudo and runs >= min_runs and success is not None and (decided >= min_decided or clearly_low)
+        if pseudo:
+            confidence = "unattributed"
+        elif high:
+            confidence = "high"
+        elif runs or decided:
+            confidence = "low"
+        else:
+            confidence = "none"
+        insufficient = not high
         known = int(g["usage_known_runs"])
-        tokens_per_run = g["tokens"] / known if known else None
+        tokens_per_run = g["tokens"] / known if known and g["tokens"] else None
+        tokens_source = "hubs" if tokens_per_run is not None else None
+        if tokens_per_run is None and key in own_usage and own_usage[key][1] > 0 and own_usage[key][0] > 0:
+            tokens_per_run = own_usage[key][0] / own_usage[key][1]
+            known = own_usage[key][1]
+            tokens_source = "our runs"
 
         local = all(is_local_model(n) for n in g["names"]) if g["names"] else False
         price = None if local else lookup_price(key, price_index)
@@ -322,12 +357,19 @@ def rank_models(
                 "ci95": [pct(s_ci[0]), pct(s_ci[1])] if s_ci else None,
                 "score": round(s_ci[0], 4) if s_ci else None,
                 "insufficient": insufficient,
+                "confidence": confidence,
                 "unattributed": pseudo,
+                "merge_score": round(mr_ci[0], 4) if decided and mr_ci else None,
+                "merge_rank": None,
+                "avg_review_rounds": round(g["review_rounds_weighted"] / g["review_rounds_weight"], 2) if g["review_rounds_weight"] else None,
+                "revert_rate_14d": pct(g["reverted_14d"] / g["revert_eligible_14d"]) if g["revert_eligible_14d"] else None,
+                "maintainer_edit_rate": pct(g["maintainer_edited_prs"] / g["maintainer_edit_samples"]) if g["maintainer_edit_samples"] else None,
                 "tier": None if insufficient else _tier(success),
                 "median_claim_to_pr_minutes": round(g["claim_minutes_weighted"] / g["claim_minutes_weight"], 1)
                 if g["claim_minutes_weight"]
                 else None,
                 "usage_known_runs": known,
+                "tokens_source": tokens_source,
                 "tokens_per_run": round(tokens_per_run) if tokens_per_run is not None else None,
                 "tokens_in": round(tokens_per_run * share) if tokens_per_run is not None else None,
                 "tokens_out": round(tokens_per_run * (1 - share)) if tokens_per_run is not None else None,
@@ -348,8 +390,10 @@ def rank_models(
             }
         )
 
+    # Every attributed model with runs gets a rank; the Wilson lower bound
+    # already sinks thin samples, and `confidence` says how far to trust it.
     ranked = sorted(
-        (m for m in out if not m["insufficient"] and m["score"] is not None),
+        (m for m in out if not m["unattributed"] and m["runs"] > 0 and m["score"] is not None),
         key=lambda m: (-m["score"], -(m["success_rate"] or 0), -m["runs"]),
     )
     prev = None
@@ -358,19 +402,48 @@ def rank_models(
         if prev and prev["ci95"] and m["ci95"] and m["ci95"][1] >= prev["ci95"][0]:
             m["tie_with_above"] = True
         prev = m
+    # PR-outcome ranking covers models with merged/closed PRs but no
+    # contributor runs too (a hive's own agents).
+    by_merge = sorted(
+        (m for m in out if not m["unattributed"] and m["merge_score"] is not None),
+        key=lambda m: (-m["merge_score"], -(m["merge_rate"] or 0), -m["merged_prs"]),
+    )
+    for i, m in enumerate(by_merge, 1):
+        m["merge_rank"] = i
     costed = sorted((m for m in ranked if m["cost_per_merged_usd"] is not None), key=lambda m: m["cost_per_merged_usd"])
     for i, m in enumerate(costed, 1):
         m["cost_rank"] = i
-    for m in costed:
+    confident = [m for m in costed if m["confidence"] == "high"]
+    for m in confident:
         m["pareto"] = not any(
             o is not m
             and (o["success_rate"] or 0) >= (m["success_rate"] or 0)
             and o["cost_per_merged_usd"] <= m["cost_per_merged_usd"]
             and ((o["success_rate"] or 0) > (m["success_rate"] or 0) or o["cost_per_merged_usd"] < m["cost_per_merged_usd"])
-            for o in costed
+            for o in confident
         )
-    rest = sorted((m for m in out if m not in ranked), key=lambda m: (m["unattributed"], -(m["runs"] or 0), m["model"]))
+    rest = sorted(
+        (m for m in out if m not in ranked),
+        key=lambda m: (m["unattributed"], m["merge_rank"] is None, m["merge_rank"] or 0, -(m["runs"] or 0), m["model"]),
+    )
     return ranked + rest
+
+
+def own_usage_by_model(runs: Iterable[dict[str, Any]]) -> dict[str, tuple[float, int]]:
+    """(tokens, runs) per canonical model from our own hub run rows."""
+    out: dict[str, list[float]] = {}
+    for r in runs or []:
+        ex = ((r.get("usage") or {}).get("executor")) or r
+        tin, tout = ex.get("input_tokens"), ex.get("output_tokens")
+        if tin is None and tout is None:
+            continue
+        total = _num(tin) + _num(tout)
+        if total <= 0:
+            continue
+        acc = out.setdefault(canonical_model(str(r.get("model") or "")), [0.0, 0])
+        acc[0] += total
+        acc[1] += 1
+    return {k: (v[0], int(v[1])) for k, v in out.items() if k}
 
 
 def measured_input_share(runs: Iterable[dict[str, Any]]) -> float | None:
@@ -388,13 +461,15 @@ def measured_input_share(runs: Iterable[dict[str, Any]]) -> float | None:
 
 METHOD = {
     "source": "each hub's public /api/contribute/effective-models (all contributors), summed per canonical model",
-    "window": "hub default (runs: last 30 days; PR outcomes: hub closed-PR lookback)",
+    "window": "window=all on every hub: all retained runs and the hub's closed-PR history",
     "yield": "verified-PR runs / runs",
     "merge_rate": "merged / (merged + closed unmerged)",
     "success": "yield x merge_rate = expected merged PR per run; ci95 = product of Wilson bounds",
-    "rank": "by the lower bound of success; tie_with_above when intervals overlap",
-    "tiers": "A >= 45%, B >= 30%, C >= 15%, D below (success point estimate); only for sufficient rows",
-    "sufficient": f"runs >= {MIN_RUNS} and (decided PRs >= {MIN_DECIDED_PRS} or the whole interval is below tier C)",
+    "rank": "every attributed model with runs, by the lower bound of success (thin samples sink on their own); tie_with_above when intervals overlap",
+    "merge_rank": "every attributed model with decided PRs (including a hive's own agents, which have no contributor runs), by the lower bound of merge rate",
+    "tiers": "A >= 45%, B >= 30%, C >= 15%, D below (success point estimate); high-confidence rows only",
+    "confidence": f"high = runs >= {MIN_RUNS} and (decided PRs >= {MIN_DECIDED_PRS} or the whole interval is below tier C); low = some data; Pareto uses high only",
+    "tokens": "hub-reported usage (only omp runs report tokens); where no hub has any, our own relays' runs of that model (tokens_source)",
     "cost": "tokens per usage-reporting run x blended list price (input share measured from our runs); no cache discount = upper bound",
     "cost_per_merged": "cost per run x runs / merged PRs",
     "pareto": "no other ranked model has both higher-or-equal success and lower-or-equal cost per merged PR",

@@ -2956,10 +2956,13 @@ class Collector:
         testbed_hosts = {h for h in hosts if h.startswith(("172.", "127.", "localhost", "192.168."))}
         return sorted(hosts - testbed_hosts)
 
-    def _refresh_model_ranking(self, hosts: list[str], combo_aliases: list[str], input_share: float | None) -> None:
+    def _refresh_model_ranking(
+        self, hosts: list[str], combo_aliases: list[str], input_share: float | None,
+        own_usage: dict[str, tuple[float, int]] | None = None,
+    ) -> None:
         def fetch(host: str) -> tuple[str, Any]:
             req = urllib.request.Request(
-                f"https://{host}/api/contribute/effective-models",
+                f"https://{host}/api/contribute/effective-models?window=all",
                 headers={"User-Agent": "hive-watch/1.0", "Accept": "application/json"},
             )
             try:
@@ -2998,7 +3001,8 @@ class Collector:
             except Exception:
                 pass
         models = mrank.rank_models(
-            mrank.aggregate(payloads), self._prices, input_share=input_share, combo_aliases=combo_aliases
+            mrank.aggregate(payloads), self._prices, input_share=input_share, combo_aliases=combo_aliases,
+            own_usage=own_usage,
         )
         ranking = {
             "generated_at": started.isoformat().replace("+00:00", "Z"),
@@ -3008,7 +3012,7 @@ class Collector:
             "hubs_ok": sum(1 for h in hubs if h["ok"]),
             "hubs_total": len(hubs),
             "hubs": hubs,
-            "windows": ["hub-default"],
+            "windows": ["all"],
             "models": models[: self.config.model_ranking_max_rows],
         }
         with self._lock:
@@ -3026,7 +3030,8 @@ class Collector:
             share = mrank.measured_input_share(hub_runs)
             aliases = [self.config.ninerouter_combo] if self.config.ninerouter_combo else []
             self._ranking_thread = threading.Thread(
-                target=self._refresh_model_ranking, args=(hosts, aliases, share), name="model-ranking", daemon=True
+                target=self._refresh_model_ranking, args=(hosts, aliases, share, mrank.own_usage_by_model(hub_runs)),
+                name="model-ranking", daemon=True
             )
             self._ranking_thread.start()
         with self._lock:

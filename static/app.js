@@ -2134,13 +2134,13 @@
       el("span", { class: "conc-tile-label" }, label),
       el("span", { class: "conc-tile-value", style: "font-size:1rem;word-break:break-word" }, value),
       sub ? el("span", { class: "conc-tile-sub" }, sub) : null);
-    const leader = ranked[0];
-    const cheapest = ranked.filter((m) => m.cost_per_merged_usd !== null && m.cost_per_merged_usd !== undefined).sort((a, b) => a.cost_per_merged_usd - b.cost_per_merged_usd)[0];
+    const leader = ranked.find((m) => m.confidence === "high");
+    const cheapest = ranked.filter((m) => m.confidence === "high" && m.cost_per_merged_usd !== null && m.cost_per_merged_usd !== undefined).sort((a, b) => a.cost_per_merged_usd - b.cost_per_merged_usd)[0];
     const oursRanked = models.filter((m) => ours.has(m.model));
     const bestOurs = oursRanked.filter((m) => m.rank).sort((a, b) => a.rank - b.rank)[0];
     const runsTotal = models.reduce((a, m) => a + (m.runs || 0), 0);
     tiles.append(
-      tile("Most effective", leader ? leader.model : "—", leader ? `${leader.success_rate}% merged PR / run · tier ${leader.tier}` : ""),
+      tile("Most effective", leader ? leader.model : "—", leader ? `${leader.success_rate}% merged PR / run · tier ${leader.tier} (high confidence)` : ""),
       tile("Cheapest per merged PR", cheapest ? cheapest.model : "—", cheapest ? `${usd(cheapest.cost_per_merged_usd)} (list price, upper bound)` : "no ranked model reports usage"),
       tile("Our best ranked model", bestOurs ? `#${bestOurs.rank} ${bestOurs.model}` : "none ranked", `${oursRanked.length} of our declared models appear on hubs`),
       tile("Runs counted", runsTotal.toLocaleString(), `${mr.hubs_ok} hubs · ${models.filter((m) => m.unattributed).length} unattributed buckets`),
@@ -2148,7 +2148,7 @@
 
     // Forest plot: point = success, bar = 95% interval, one row per ranked model.
     if (ranked.length) {
-      const rowH = 22, padL = 230, padR = 60, W = 760, H = ranked.length * rowH + 34;
+      const rowH = 22, padL = 300, padR = 90, W = 900, H = ranked.length * rowH + 34;
       const x = (v) => padL + (Math.max(0, Math.min(100, v)) / 100) * (W - padL - padR);
       const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: String(W), height: String(H), class: "ranking-forest", "aria-hidden": "true" });
       for (const g of [0, 15, 30, 45, 60, 80, 100]) {
@@ -2157,16 +2157,16 @@
       }
       ranked.forEach((m, i) => {
         const y = 14 + i * rowH;
-        const color = m.tier === "A" ? "var(--green)" : m.tier === "B" ? "var(--sky)" : m.tier === "C" ? "var(--amber)" : "var(--red)";
-        svg.appendChild(svgEl("text", { x: padL - 8, y: y + 4, "text-anchor": "end", fill: ours.has(m.model) ? "var(--sky)" : "currentColor", "font-size": "12", "font-weight": ours.has(m.model) ? "700" : "400" }, `${m.tie_with_above ? "≈" : ""}${m.rank}. ${m.model.length > 30 ? m.model.slice(0, 29) + "…" : m.model}`));
+        const color = m.confidence !== "high" ? "var(--text-secondary)" : m.tier === "A" ? "var(--green)" : m.tier === "B" ? "var(--sky)" : m.tier === "C" ? "var(--amber)" : "var(--red)";
+        svg.appendChild(svgEl("text", { x: padL - 8, y: y + 4, "text-anchor": "end", fill: ours.has(m.model) ? "var(--sky)" : "currentColor", "font-size": "12", "font-weight": ours.has(m.model) ? "700" : "400" }, `${m.tie_with_above ? "≈" : ""}${m.rank}. ${m.model.length > 36 ? m.model.slice(0, 35) + "…" : m.model}`));
         if (m.ci95) svg.appendChild(svgEl("line", { x1: x(m.ci95[0]), x2: x(m.ci95[1]), y1: y, y2: y, stroke: color, "stroke-width": "4", "stroke-linecap": "round", opacity: "0.45" }));
         svg.appendChild(svgEl("circle", { cx: x(m.success_rate || 0), cy: y, r: "5", fill: color }));
-        svg.appendChild(svgEl("text", { x: W - padR + 8, y: y + 4, fill: "var(--text-secondary)", "font-size": "11" }, `${m.success_rate}% ${m.tier}`));
+        svg.appendChild(svgEl("text", { x: W - padR + 8, y: y + 4, fill: "var(--text-secondary)", "font-size": "11" }, `${m.success_rate ?? "—"}% ${m.tier || "low"}`));
       });
-      const summary = `Ranked models by merged PR per run: ` + ranked.map((m) => `${m.rank} ${m.model} ${m.success_rate}% (interval ${m.ci95 ? m.ci95.join("–") : "?"}%), tier ${m.tier}`).join("; ");
+      const summary = `Ranked models by merged PR per run: ` + ranked.map((m) => `${m.rank} ${m.model} ${m.success_rate ?? "—"}% (interval ${m.ci95 ? m.ci95.join("–") : "?"}%), ${m.tier ? "tier " + m.tier : "low confidence"}`).join("; ");
       chart.appendChild(el("div", { class: "ranking-forest-wrap", tabindex: "0", role: "region", "aria-label": "Ranking chart (scrolls sideways on small screens)" },
         el("div", { role: "img", "aria-label": summary }, svg)));
-      chart.appendChild(el("p", { class: "meta-text" }, "Dashed lines mark the tier cutoffs (C 15%, B 30%, A 45%). Colour = tier; bold blue names are models our relays declare."));
+      chart.appendChild(el("p", { class: "meta-text" }, "Dashed lines mark the tier cutoffs (C 15%, B 30%, A 45%). Colour = tier; grey = low confidence (fewer than 20 runs or 10 decided PRs); bold blue names are models our relays declare."));
     } else {
       chart.appendChild(el("p", { class: "meta-text" }, "No model has enough runs to rank yet."));
     }
@@ -2189,7 +2189,7 @@
     methodEl.appendChild(el("p", { class: "meta-text" }, `Input share ${method.input_share} (${method.input_share_source || "default"}); ${method.prices_known || 0} list prices from ${method.price_list || "—"}. Testbed and offline-benchmark results for our own models are on the Effectiveness tab (different instruments, not comparable with this table).`));
   }
 
-  const rankingView = { sort: "rank", showAll: false };
+  const rankingView = { sort: "rank", highOnly: false };
 
   function renderModelRanking(snap) {
     const slot = document.getElementById("ranking-table-slot");
@@ -2203,15 +2203,15 @@
         return b;
       };
       const allBox = el("input", { type: "checkbox", id: "ranking-all" });
-      allBox.addEventListener("change", () => { rankingView.showAll = allBox.checked; renderModelRanking(state.snapshot); });
+      allBox.addEventListener("change", () => { rankingView.highOnly = allBox.checked; renderModelRanking(state.snapshot); });
       card = el("section", { class: "card", id: "ranking-card", "aria-labelledby": "h-ranking" },
         el("div", { class: "card-header" },
           el("div", { class: "card-title-group" },
             el("h2", { id: "h-ranking" }, "Ranking table"),
             el("span", { class: "meta-text", id: "ranking-meta" }, "")),
           el("div", { class: "card-actions", role: "group", "aria-label": "Sort ranking", style: "display:flex;gap:8px;flex-wrap:wrap;align-items:center" },
-            sortBtn("rank", "Most effective"), sortBtn("cost", "Most cost-effective"),
-            el("label", { for: "ranking-all", class: "meta-text" }, allBox, " show insufficient / unattributed"))),
+            sortBtn("rank", "Most effective"), sortBtn("merge", "Best PR quality"), sortBtn("cost", "Most cost-effective"),
+            el("label", { for: "ranking-all", class: "meta-text" }, allBox, " high confidence only"))),
         el("div", { id: "ranking-body" }));
       slot.appendChild(card);
     }
@@ -2231,34 +2231,40 @@
     const ci = (c) => (c ? `${c[0]}–${c[1]}%` : "—");
     const kfmt = (n) => (n === null || n === undefined ? "—" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
     let rows = (mr.models || []).slice();
-    if (!rankingView.showAll) rows = rows.filter((m) => m.rank !== null && m.rank !== undefined);
+    if (rankingView.highOnly) rows = rows.filter((m) => m.confidence === "high");
+    const nil = (v) => v === null || v === undefined;
     if (rankingView.sort === "cost") {
       rows.sort((a, b) => (a.cost_per_merged_usd ?? Infinity) - (b.cost_per_merged_usd ?? Infinity) || (a.rank ?? 1e9) - (b.rank ?? 1e9));
+    } else if (rankingView.sort === "merge") {
+      rows.sort((a, b) => (a.merge_rank ?? 1e9) - (b.merge_rank ?? 1e9) || (a.rank ?? 1e9) - (b.rank ?? 1e9));
     }
+    const counts = (mr.models || []).reduce((acc, m) => { acc[m.confidence || "low"] = (acc[m.confidence || "low"] || 0) + 1; return acc; }, {});
+    body.appendChild(el("p", { class: "meta-text" }, `${(mr.models || []).length} models: ${counts.high || 0} high confidence, ${counts.low || 0} low, ${counts.unattributed || 0} unattributed buckets${counts.none ? `, ${counts.none} without data` : ""}. Every model with runs gets a rank; thin samples sink because the rank uses the interval's lower bound.`));
     if (!rows.length) { body.appendChild(el("p", { class: "meta-text" }, "No model has enough runs yet.")); return; }
     const tierPill = (m) => m.unattributed ? el("span", { class: "pill pill-muted" }, "unattributed")
-      : m.insufficient ? el("span", { class: "pill pill-muted" }, "insufficient")
+      : m.confidence !== "high" ? el("span", { class: "pill pill-muted", title: "fewer than 20 runs or 10 decided PRs" }, "low data")
       : el("span", { class: `pill mono ${m.tier === "A" ? "pill-green" : m.tier === "D" ? "pill-red" : ""}` }, m.tier);
     const priceTitle = (m) => m.price_source ? `${m.price_source}${m.price_in_per_mtok !== null ? ` · in $${m.price_in_per_mtok}/Mtok, out $${m.price_out_per_mtok}/Mtok` : ""}${m.free_route ? " · a :free route exists" : ""}` : "no list price found";
-    const heads = ["#", "Tier", "Model", "Hubs", "Runs", "Merged PRs", "Verified PR / run", "Merge rate", "Merged PR / run", "95% interval", "Tokens / run", "$ / merged PR", "Pareto"];
+    const heads = ["#", "Tier", "Model", "Hubs", "Runs", "Merged PRs", "Verified PR / run", "Merge rate", "PR quality #", "Merged PR / run", "95% interval", "Tokens / run", "$ / merged PR", "Pareto"];
     body.appendChild(el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Model ranking across hubs" },
       el("table", { class: "data-table" },
-        el("thead", {}, el("tr", {}, ...heads.map((h, i) => el("th", { scope: "col", class: i >= 3 && i <= 11 && i !== 9 ? "num" : "" }, h)))),
-        el("tbody", {}, ...rows.map((m) => el("tr", {},
+        el("thead", {}, el("tr", {}, ...heads.map((h, i) => el("th", { scope: "col", class: i >= 3 && i <= 12 && i !== 10 ? "num" : "" }, h)))),
+        el("tbody", {}, ...rows.map((m) => el("tr", { class: m.confidence === "high" ? "" : "row-low-confidence" },
           el("td", { class: "mono" }, m.rank ? `${m.tie_with_above ? "≈" : ""}${m.rank}` : "—"),
           el("td", {}, tierPill(m)),
-          el("td", { class: "mono", title: (m.aliases || []).join(", ") }, m.model, ourModels(snap).has(m.model) ? el("span", { class: "pill pill-sky", style: "margin-left:6px", title: "a model our relays declare" }, "ours") : ""),
+          el("td", { class: "mono", style: "white-space:nowrap", title: (m.aliases || []).join(", ") }, m.model, ourModels(snap).has(m.model) ? el("span", { class: "pill pill-sky", style: "margin-left:6px", title: "a model our relays declare" }, "ours") : ""),
           el("td", { class: "num mono", title: (m.hub_ranks || []).map((h) => `${h.host}: ${h.rank ? "#" + h.rank : h.bucket}`).join("\n") }, String(m.hubs)),
           el("td", { class: "num mono" }, String(m.runs)),
           el("td", { class: "num mono" }, String(m.merged_prs)),
           el("td", { class: "num mono", title: ci(m.yield_ci95) }, pct(m.yield_rate)),
           el("td", { class: "num mono", title: ci(m.merge_ci95) }, pct(m.merge_rate)),
+          el("td", { class: "num mono", title: "rank by the lower bound of merge rate; covers models with PRs but no contributor runs" }, nil(m.merge_rank) ? "—" : String(m.merge_rank)),
           el("td", { class: "num mono" }, pct(m.success_rate)),
           el("td", { class: "mono" }, ci(m.ci95)),
-          el("td", { class: "num mono", title: `${m.usage_known_runs} runs reported usage` }, kfmt(m.tokens_per_run)),
+          el("td", { class: "num mono", title: m.tokens_source ? `${m.usage_known_runs} runs reported usage (${m.tokens_source})` : "no run of this model reported tokens (only omp runs do)" }, kfmt(m.tokens_per_run), m.tokens_source === "our runs" ? el("span", { class: "meta-text" }, " ours") : ""),
           el("td", { class: "num mono", title: priceTitle(m) + (m.hub_cost_per_merged_usd !== null && m.hub_cost_per_merged_usd !== undefined ? ` · hub-reported ${usd(m.hub_cost_per_merged_usd)}` : "") }, m.price_source === "local" ? "local" : usd(m.cost_per_merged_usd)),
           el("td", {}, m.pareto ? el("span", { class: "pill pill-green" }, "frontier") : "")))))));
-    body.appendChild(el("p", { class: "meta-text" }, "Merged PR / run = (runs with a verified PR ÷ runs) × (merged ÷ merged + closed unmerged), summed over every hub's public effective-models ranking (all contributors, hub windows). Ranked by the lower bound of its 95% interval; ≈ marks a rank whose interval overlaps the row above (a tie within noise). Tiers: A ≥ 45%, B ≥ 30%, C ≥ 15%, D below. $ / merged PR = tokens per run × list price (input share measured from our runs, no cache discount, so an upper bound) × runs ÷ merged PRs; hover for the price source and any hub-reported cost. Frontier = no other model is both at least as effective and at least as cheap. Quality, cost and speed stay separate columns, as in akitaonrails.com's LLM benchmarks v4/v5."));
+    body.appendChild(el("p", { class: "meta-text" }, "Merged PR / run = (runs with a verified PR ÷ runs) × (merged ÷ merged + closed unmerged), summed over every hub's public effective-models ranking (all contributors, each hub's full history). Every model with runs is ranked by the lower bound of its 95% interval, so thin samples sink on their own; tiers and the frontier use high-confidence rows only (20+ runs, 10+ decided PRs). PR quality # ranks every model with decided PRs by merge rate, including a hive's own agents that have no contributor runs; ≈ marks a rank whose interval overlaps the row above (a tie within noise). Tiers: A ≥ 45%, B ≥ 30%, C ≥ 15%, D below. $ / merged PR = tokens per run × list price (input share measured from our runs, no cache discount, so an upper bound) × runs ÷ merged PRs; hover for the price source and any hub-reported cost. Frontier = no other model is both at least as effective and at least as cheap. Quality, cost and speed stay separate columns, as in akitaonrails.com's LLM benchmarks v4/v5."));
   }
 
   function renderAll() {

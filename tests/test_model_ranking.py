@@ -78,11 +78,17 @@ class TestRank(unittest.TestCase):
         self.assertAlmostEqual(top["cost_per_run_usd"], 0.56, places=4)
         self.assertAlmostEqual(top["cost_per_merged_usd"], round(0.56 * 60 / 38, 5), places=4)
         flash = by["flash-2"]
-        self.assertEqual(flash["rank"], 2)
+        self.assertEqual(flash["confidence"], "high")
+        self.assertLess(top["rank"], flash["rank"])
         self.assertTrue(flash["pareto"] and top["pareto"])  # cheaper vs better: both on the frontier
         self.assertEqual(flash["cost_rank"], 1)
         self.assertTrue(by["tiny"]["insufficient"])
-        self.assertIsNone(by["tiny"]["rank"])
+        self.assertEqual(by["tiny"]["confidence"], "low")
+        self.assertIsNotNone(by["tiny"]["rank"])  # every attributed model with runs is ranked
+        self.assertIsNone(by["tiny"]["tier"])  # tiers only for high confidence
+        self.assertFalse(by["tiny"]["pareto"])
+        self.assertEqual(by["router-alias-unresolved"]["confidence"], "unattributed")
+        self.assertIsNone(by["router-alias-unresolved"]["merge_rank"])
         self.assertTrue(by["router-alias-unresolved"]["unattributed"])
         self.assertIsNone(by["router-alias-unresolved"]["rank"])
         self.assertEqual(rows[-1]["model"], "router-alias-unresolved")  # unattributed last
@@ -101,8 +107,41 @@ class TestRank(unittest.TestCase):
         self.assertFalse(by["dud"]["insufficient"])
         self.assertEqual(by["dud"]["tier"], "D")
         self.assertEqual(by["dud"]["success_rate"], 0.0)
-        self.assertEqual(by["dud"]["rank"], 2)
+        self.assertEqual(by["dud"]["rank"], 3)  # below "few" (low confidence but a better lower bound)
         self.assertTrue(by["few"]["insufficient"])  # 4 decided PRs, interval still wide
+        self.assertEqual(by["few"]["confidence"], "low")
+
+    def test_merge_rank_covers_models_without_runs(self):
+        p = {"h": {"ranked": [row("claude-x-1", 40, 30, 28, 2), row("hive-agent-model", 0, 0, 50, 2)]}}
+        by = {r["model"]: r for r in mr.rank_models(mr.aggregate(p), {})}
+        self.assertIsNone(by["hive-agent-model"]["rank"])
+        self.assertEqual(by["hive-agent-model"]["merge_rank"], 1)
+        self.assertEqual(by["claude-x-1"]["merge_rank"], 2)
+
+    def test_free_suffix_folds_into_base_model(self):
+        p = {"a": {"ranked": [row("muse-ember-1.1-free", 10, 1, 1, 0)]}, "b": {"ranked": [row("muse-ember-1.1", 15, 2, 1, 1)]}}
+        agg = mr.aggregate(p)
+        self.assertEqual(list(agg), ["muse-ember-1.1"])
+        self.assertEqual(agg["muse-ember-1.1"]["runs"], 25)
+        self.assertTrue(mr.is_pseudo_model(mr.canonical_model("hive-free")))
+
+    def test_own_usage_fills_missing_tokens(self):
+        own = mr.own_usage_by_model([
+            {"model": "9router/openrouter/nvidia/nemo-3:free", "input_tokens": 900_000, "output_tokens": 100_000},
+            {"model": "9router/nvidia/nemo-3", "input_tokens": 1_000_000, "output_tokens": 0},
+            {"model": "9router/nvidia/nemo-3", "input_tokens": None, "output_tokens": None},
+        ])
+        self.assertEqual(own["nemo-3"], (2_000_000.0, 2))
+        p = {"h": {"ranked": [row("nemo-3", 30, 6, 4, 2)]}}
+        r = mr.rank_models(mr.aggregate(p), mr.build_price_index(PRICES), input_share=0.9, own_usage=own)[0]
+        self.assertEqual(r["tokens_source"], "our runs")
+        self.assertEqual(r["tokens_per_run"], 1_000_000)
+        self.assertTrue(r["free_route"])
+        self.assertAlmostEqual(r["cost_per_run_usd"], 1.0 * (0.9 * 0.5 + 0.1 * 2.0), places=4)
+
+    def test_canonical_folds_trailing_dot_and_contributor(self):
+        self.assertEqual(mr.canonical_model("gpt-6.2-sol."), "gpt-6.2-sol")
+        self.assertEqual(mr.canonical_model("muse-spark-1.3-contributor"), "muse-spark-1.3")
 
     def test_local_models_have_no_price(self):
         p = {"h": {"ranked": [row("qwen4-35b-gguf-q5", 30, 15, 12, 3, tokens=1_000_000, known=30)]}}

@@ -1299,3 +1299,5 @@ html {
 .method-list { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0 0 8px; }
 .method-list dt { font-weight: 600; }
 .method-list dd { margin: 0; }
+
+.row-low-confidence td { opacity: 0.72; }
