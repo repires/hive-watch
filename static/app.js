@@ -980,6 +980,14 @@
     if (q24 && q24.runs >= 10 && q24.inconclusive_rate >= 30) {
       items.push({ tone: "amber", text: q24.inconclusive + " of " + q24.runs + " runs in 24h exited without a conclusion (" + q24.inconclusive_rate + "%)", action: () => setTab("work") });
     }
+    const mf = snap.model_floor || null;
+    if (mf && (mf.hubs || []).length) {
+      const badFloor = mf.hubs.filter((r) => r.status !== "ranked");
+      if (badFloor.length) {
+        const modelName = (mf.models && mf.models[0]) || "declared model";
+        items.push({ tone: "amber", text: "Model floor risk: " + modelName + " is not ranked/accepted on " + badFloor.length + " of " + mf.hubs_total + " hubs — relays may fail to start when the floor lands (see Work tab, Model floor watch)", action: () => setTab("work") });
+      }
+    }
     const gen = Date.parse(snap.generated_at || "");
     if (!Number.isNaN(gen) && (Date.now() - gen) / 1000 > staleThresholdSec(snap)) {
       items.push({ tone: "red", text: `Snapshot stale — last collector update ${formatAgo(snap.generated_at)}`, action: null });
@@ -1141,6 +1149,26 @@
         "No token data"));
       culBlock.appendChild(culTable("Top repos by non-concluded runs", cohortHeads, cohortRows(cul.top_repos), "No repo data"));
       breakdown.appendChild(culBlock);
+    }
+    const mf2 = snap.model_floor || null;
+    if (mf2 && (mf2.hubs || []).length) {
+      const mfRows = mf2.hubs.map((r) => el("tr", {},
+        el("td", {}, r.name || r.host || "—"),
+        el("td", { class: "mono" }, r.model || "—"),
+        el("td", {}, r.status),
+        el("td", { class: "num mono" }, r.rank != null ? String(r.rank) : "—"),
+        el("td", { class: "num mono" }, r.score != null ? Number(r.score).toFixed(3) : "—"),
+        el("td", { class: "num mono" }, r.verified_pr_run_rate != null ? Math.round(r.verified_pr_run_rate * 1000) / 10 + "%" : "—"),
+        el("td", { class: "num mono" }, r.merged_prs != null ? String(r.merged_prs) : "—"),
+        el("td", { class: "num mono" }, r.runs != null ? String(r.runs) : "—"),
+        el("td", {}, (r.accepted_top || []).join(", ") || "—")));
+      const mfHeads = ["Hub", "Declared model", "Status", "Rank", "Score", "Verified PR %", "Merged PRs", "Runs", "Top accepted here"];
+      breakdown.appendChild(el("div", {},
+        el("h3", {}, "Model floor watch — declared model vs hub ranked list (hubs " + mf2.hubs_ok + "/" + mf2.hubs_total + ")"),
+        el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Model floor watch" },
+          el("table", { class: "data-table" },
+            el("thead", {}, el("tr", {}, ...mfHeads.map((h4, idx) => el("th", { scope: "col", class: idx === 0 ? "" : "num" }, h4)))),
+            el("tbody", {}, ...mfRows)))));
     }
     const covStart = q.coverage_start ? fmtBucket(q.coverage_start, true) : "—";
     noteEl.textContent = "Concluded = hub verdict/headless completion OR a verified GitHub artifact (matched PR, pr_opened event, or comment event). Inconclusive = hub idle exit (chrome_idle, exited without a conclusion) with no verified artifact. Relay-reported successes without a verified artifact are not counted as concluded. Fast-exit = under 120s. Comment verification uses the recent GitHub events feed (partial coverage: " + q.comment_events + " events). † window reaches before retained history (starts " + covStart + "). Coverage: " + q.hubs_ok + "/" + q.hubs_total + " hubs (" + q.hub_runs + " hub runs), " + q.local_runs + " local runs.";
@@ -1746,7 +1774,7 @@
     if (!snap) return;
     const activeKey = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fkey : null;
     memo("kpis", [snap.summary, snap.ninerouter, snap.work_done, snap.prs, snap.tasks, snap.generated_at, state.window], () => renderKPIs(snap));
-    memo("attention", [snap.summary, snap.relays, snap.hives, snap.prs, snap.ninerouter, snap.work_done, snap.quality, snap.generated_at], () => renderAttention(snap));
+    memo("attention", [snap.summary, snap.relays, snap.hives, snap.prs, snap.ninerouter, snap.work_done, snap.quality, snap.model_floor, snap.generated_at], () => renderAttention(snap));
     memo("spark", [snap.tasks, state.window], () => renderSpark(snap));
     memo("concurrency", [snap.concurrency, state.window], () => renderConcurrency(snap));
     memo("recentFailures", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentFailures(snap));

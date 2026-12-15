@@ -1667,6 +1667,41 @@ def compute_quality(
     }
 
 
+def _match_effective_model(payload: dict[str, Any], declared: str) -> dict[str, Any] | None:
+    """Find a declared model in a hub effective-models payload.
+
+    Hubs record the rollup under the provider-stripped name (for example
+    hive-free) with full declared names in sources (9router/hive-free), so
+    match on either. Status is ranked when the entry sits in the ranked
+    list (merged-PR sample floor met), otherwise insufficient.
+    """
+    ranked = [e for e in (payload.get("ranked") or []) if isinstance(e, dict)]
+    insufficient = [e for e in (payload.get("insufficient") or []) if isinstance(e, dict)]
+    if not ranked and isinstance(payload.get("configurations"), dict):
+        cfg = payload["configurations"]
+        ranked = [e for e in (cfg.get("ranked") or []) if isinstance(e, dict)]
+        insufficient = [e for e in (cfg.get("insufficient") or []) if isinstance(e, dict)]
+    ranked_ids = {id(e) for e in ranked}
+    short = declared.split("/")[-1]
+    for entry in ranked + insufficient:
+        names = [str(entry.get("model") or "")]
+        for src in entry.get("sources") or []:
+            if isinstance(src, dict):
+                names.append(str(src.get("model") or ""))
+        if declared in names or short in names:
+            return {
+                "status": "ranked" if id(entry) in ranked_ids else "insufficient",
+                "rank": entry.get("effectiveness_rank"),
+                "score": entry.get("score"),
+                "merged_prs": entry.get("merged_prs"),
+                "runs": entry.get("runs"),
+                "verified_pr_run_rate": entry.get("verified_pr_run_rate"),
+                "nothing_to_ship_rate": entry.get("nothing_to_ship_rate"),
+                "setup_reliability": entry.get("setup_reliability"),
+            }
+    return None
+
+
 class Collector:
     """Thread-safe background collector with in-memory snapshot caching."""
 
@@ -1685,6 +1720,10 @@ class Collector:
         self._hub_runs_next_attempt_at: float = 0.0
         self._hub_runs_ok: int = 0
         self._hub_runs_total: int = 0
+        self._eff_rows: list[dict[str, Any]] | None = None
+        self._eff_next_attempt_at: float = 0.0
+        self._eff_ok: int = 0
+        self._eff_total: int = 0
         self._last_refresh: float = 0.0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -2226,6 +2265,77 @@ class Collector:
             sys.stderr.flush()
         return runs
 
+    def _fetch_effective_models(
+        self, hub_urls: list[str], declared_models: list[str]
+    ) -> list[dict[str, Any]]:
+        """Fetch each hub's model-effectiveness ranking for our declared model(s).
+
+        Hubs publish /api/contribute/effective-models (ranked models meeting
+        the merged-PR sample floor, plus insufficient/absent entries). The
+        maintainer's upcoming model floor will reject unlisted declared
+        models at contributor start, so this watch flags our configured
+        model per hub before relays break. Throttled like hub runs.
+        """
+        if not hub_urls or not declared_models:
+            return self._eff_rows or []
+        cache_key = (tuple(hub_urls), tuple(declared_models))
+        if self._eff_rows is not None and self._eff_next_attempt_at > time.monotonic():
+            if getattr(self, "_eff_cache_key", None) == cache_key:
+                return self._eff_rows
+
+        def fetch_one(url: str) -> list[dict[str, Any]]:
+            host = url.split("//", 1)[-1].split("/", 1)[0]
+            req = urllib.request.Request(
+                url.rstrip("/") + "/api/contribute/effective-models",
+                headers={"User-Agent": "hive-watch/1.0", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                payload = json.load(resp)
+            accepted_top = [
+                str(e.get("model") or "")
+                for e in (payload.get("ranked") or [])[:3]
+                if isinstance(e, dict) and e.get("model")
+            ]
+            rows: list[dict[str, Any]] = []
+            for declared in declared_models:
+                match = _match_effective_model(payload, declared)
+                row = {
+                    "host": host,
+                    "model": declared,
+                    "status": match["status"] if match else "absent",
+                    "rank": match.get("rank") if match else None,
+                    "score": match.get("score") if match else None,
+                    "merged_prs": match.get("merged_prs") if match else None,
+                    "runs": match.get("runs") if match else None,
+                    "verified_pr_run_rate": match.get("verified_pr_run_rate") if match else None,
+                    "nothing_to_ship_rate": match.get("nothing_to_ship_rate") if match else None,
+                    "setup_reliability": match.get("setup_reliability") if match else None,
+                    "accepted_top": accepted_top,
+                }
+                rows.append(row)
+            return rows
+
+        rows_all: list[dict[str, Any]] = []
+        ok = 0
+        with ThreadPoolExecutor(max_workers=min(8, len(hub_urls))) as pool:
+            futures = {pool.submit(fetch_one, u): u for u in hub_urls}
+            for fut in futures:
+                try:
+                    rows_all.extend(fut.result())
+                    ok += 1
+                except Exception:
+                    continue
+        self._eff_rows = rows_all
+        self._eff_ok = ok
+        self._eff_total = len(hub_urls)
+        self._eff_cache_key = cache_key
+        backoff = 60 if ok == 0 else 120
+        self._eff_next_attempt_at = time.monotonic() + backoff
+        if ok != len(hub_urls):
+            sys.stderr.write(f"[hive-watch] effective-models fetch: {ok}/{len(hub_urls)} hubs ok\n")
+            sys.stderr.flush()
+        return rows_all
+
     def refresh_now(self, force_prs: bool = False) -> dict[str, Any]:
         t0 = time.monotonic()
         docker_items = self._discover_docker_relays()
@@ -2251,6 +2361,8 @@ class Collector:
             }
         )
         hub_runs = self._fetch_hub_runs(hub_urls)
+        declared_models = sorted({str(r.get("model") or "") for r in relays if r.get("model")})
+        eff_rows = self._fetch_effective_models(hub_urls, declared_models)
         hives = aggregate_hives(relays, registry_names)
         with self._lock:
             previous_hives = (self._snapshot or {}).get("hives")
@@ -2482,6 +2594,16 @@ class Collector:
             intervals=concurrency_intervals,
         )
 
+        model_floor = {
+            "models": declared_models,
+            "hubs_ok": self._eff_ok,
+            "hubs_total": self._eff_total,
+            "hubs": [
+                {**row, "name": registry_names.get(str(row.get("host") or "")) or row.get("host")}
+                for row in eff_rows
+            ],
+        }
+
         snapshot = {
             "title": self.config.dashboard_title,
             "generated_at": now_dt.isoformat().replace("+00:00", "Z"),
@@ -2514,10 +2636,20 @@ class Collector:
                     if self._hub_runs_ok
                     else "unavailable"
                 ),
+                "effective_models": (
+                    "skipped"
+                    if not hub_urls or not declared_models
+                    else "ok"
+                    if self._eff_total and self._eff_ok == self._eff_total
+                    else "partial"
+                    if self._eff_ok
+                    else "unavailable"
+                ),
             },
             "work_done": work_done,
             "concurrency": concurrency,
             "quality": quality,
+            "model_floor": model_floor,
             "ninerouter": ninerouter,
             "relays": relay_summaries,
             "hives": hives,

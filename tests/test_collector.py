@@ -11,6 +11,7 @@ from unittest.mock import patch
 from app.collector import (
     Collector,
     _apply_last_known_hive_stats,
+    _match_effective_model,
     aggregate_hives,
     attribute_pr_models,
     build_usage_index,
@@ -600,8 +601,11 @@ class TestUsageIndexAndSnapshotShape(unittest.TestCase):
         ):
             snap = collector.refresh_now(force_prs=True)
 
-        self.assertEqual(set(snap["sources"]), {"docker_relays", "hive_registry", "github_prs", "ninerouter_db", "ninerouter_gateway", "hub_runs"})
+        self.assertEqual(set(snap["sources"]), {"docker_relays", "hive_registry", "github_prs", "ninerouter_db", "ninerouter_gateway", "hub_runs", "effective_models"})
         self.assertEqual(snap["sources"]["hub_runs"], "skipped")
+        self.assertEqual(snap["sources"]["effective_models"], "skipped")
+        self.assertEqual(set(snap["model_floor"]), {"models", "hubs_ok", "hubs_total", "hubs"})
+        self.assertEqual(snap["model_floor"]["models"], ["9router/hive-free"])
         self.assertEqual(set(snap["quality"]["windows"]), {"today", "24h", "7d", "30d", "60d", "all"})
         self.assertEqual(snap["quality"]["windows"]["all"]["runs"], 2)
         self.assertEqual(snap["quality"]["hub_runs"], 0)
@@ -1216,5 +1220,63 @@ class TestCulprits(unittest.TestCase):
         self.assertEqual(runs[0]["effort"], "default")
         self.assertEqual(runs[0]["repeat_offer_count"], 7)
         self.assertEqual(runs[0]["input_tokens"], 12345)
+class TestEffectiveModels(unittest.TestCase):
+    def _payload(self):
+        return {
+            "ranked": [
+                {"model": "claude-opus-5.5", "backend": "claude, omp", "effectiveness_rank": 1, "score": 0.5,
+                 "merged_prs": 292, "prs": 308, "runs": 400, "verified_pr_run_rate": 0.73,
+                 "sources": [{"model": "claude-opus-5.5", "backend": "omp"}]},
+            ],
+            "insufficient": [
+                {"model": "hive-free", "backend": "omp, opencode", "score": 0, "merged_prs": 0, "runs": 282,
+                 "verified_pr_run_rate": 0, "nothing_to_ship_rate": 0.699, "setup_reliability": 0.502,
+                 "sources": [{"model": "9router/hive-free", "backend": "omp"}]},
+            ],
+        }
+
+    def test_match_ranked_by_short_name(self) -> None:
+        match = _match_effective_model(self._payload(), "anthropic/claude-opus-5.5")
+        self.assertIsNotNone(match)
+        self.assertEqual(match["status"], "ranked")
+        self.assertEqual(match["rank"], 1)
+
+    def test_match_insufficient_by_source_name(self) -> None:
+        match = _match_effective_model(self._payload(), "9router/hive-free")
+        self.assertIsNotNone(match)
+        self.assertEqual(match["status"], "insufficient")
+        self.assertEqual(match["runs"], 282)
+        self.assertEqual(match["verified_pr_run_rate"], 0)
+
+    def test_match_absent_and_configurations_fallback(self) -> None:
+        self.assertIsNone(_match_effective_model(self._payload(), "9router/nonexistent"))
+        nested = {"configurations": self._payload()}
+        match = _match_effective_model(nested, "9router/hive-free")
+        self.assertIsNotNone(match)
+        self.assertEqual(match["status"], "insufficient")
+
+    def test_fetch_effective_models_throttled(self) -> None:
+        import json as json_mod
+        from unittest.mock import MagicMock
+
+        ctx = MagicMock()
+        ctx.__enter__.return_value.read.return_value = json_mod.dumps(self._payload()).encode()
+        collector = Collector(Config(github_author="repires"))
+        with patch("app.collector.urllib.request.urlopen", return_value=ctx) as urlopen:
+            rows = collector._fetch_effective_models(["https://school.example"], ["9router/hive-free"])
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["status"], "insufficient")
+            self.assertEqual(rows[0]["host"], "school.example")
+            self.assertEqual(rows[0]["accepted_top"], ["claude-opus-5.5"])
+            self.assertEqual(collector._eff_ok, 1)
+            again = collector._fetch_effective_models(["https://school.example"], ["9router/hive-free"])
+            self.assertEqual(again, rows)
+            self.assertEqual(urlopen.call_count, 1)
+            # Changed declared model invalidates the cache key.
+            rows2 = collector._fetch_effective_models(["https://school.example"], ["anthropic/claude-opus-5.5"])
+            self.assertEqual(rows2[0]["status"], "ranked")
+            self.assertEqual(urlopen.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
