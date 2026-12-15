@@ -45,6 +45,7 @@
       <button type="button" role="tab" class="tab-btn active" id="tab-overview" data-tab="overview" aria-selected="true" aria-controls="panel-overview">Overview</button>
       <button type="button" role="tab" class="tab-btn" id="tab-fleet" data-tab="fleet" aria-selected="false" aria-controls="panel-fleet" tabindex="-1">Fleet</button>
       <button type="button" role="tab" class="tab-btn" id="tab-work" data-tab="work" aria-selected="false" aria-controls="panel-work" tabindex="-1">Work</button>
+      <button type="button" role="tab" class="tab-btn" id="tab-effectiveness" data-tab="effectiveness" aria-selected="false" aria-controls="panel-effectiveness" tabindex="-1">Effectiveness</button>
       <button type="button" role="tab" class="tab-btn" id="tab-prs" data-tab="prs" aria-selected="false" aria-controls="panel-prs" tabindex="-1">PRs</button>
       <button type="button" role="tab" class="tab-btn" id="tab-models" data-tab="models" aria-selected="false" aria-controls="panel-models" tabindex="-1">Models &amp; Cost</button>
     </div>
@@ -286,21 +287,7 @@
         </div>
       </section>
 
-            <section class="card" aria-labelledby="h-run-quality">
-        <div class="card-header">
-          <div class="card-title-group">
-            <h2 id="h-run-quality">Run Quality — Concluded vs Exited Empty</h2>
-            <span class="count-badge" id="quality-badge">—</span>
-          </div>
-          <span class="meta-text" id="quality-summary"></span>
-        </div>
-        <div class="concurrency-metrics" id="quality-metrics" role="group" aria-label="Run quality metrics for the selected window"></div>
-        <div id="quality-windows-wrap" class="table-wrapper" tabindex="0" role="region" aria-labelledby="h-run-quality"></div>
-        <div id="quality-breakdown"></div>
-        <p class="meta-text" id="quality-note"></p>
-      </section>
-
-<section class="card" aria-labelledby="h-detailed-tasks">
+            <section class="card" aria-labelledby="h-detailed-tasks">
         <div class="card-header">
           <div class="card-title-group">
             <h2 id="h-detailed-tasks">Detailed Tasks</h2>
@@ -354,7 +341,25 @@
       </section>
     </section>
 
-    <!-- ============ PRS ============ -->
+        <!-- ============ EFFECTIVENESS ============ -->
+    <section data-panel="effectiveness" id="panel-effectiveness" role="tabpanel" aria-labelledby="tab-effectiveness" hidden>
+      <section class="card" aria-labelledby="h-run-quality">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 id="h-run-quality">Run Quality — Concluded vs Exited Empty</h2>
+            <span class="count-badge" id="quality-badge">—</span>
+          </div>
+          <span class="meta-text" id="quality-summary"></span>
+        </div>
+        <div class="concurrency-metrics" id="quality-metrics" role="group" aria-label="Run quality metrics for the selected window"></div>
+        <div id="quality-windows-wrap" class="table-wrapper" tabindex="0" role="region" aria-labelledby="h-run-quality"></div>
+        <div id="quality-breakdown"></div>
+        <p class="meta-text" id="quality-note"></p>
+      </section>
+
+    </section>
+
+<!-- ============ PRS ============ -->
     <section data-panel="prs" id="panel-prs" role="tabpanel" aria-labelledby="tab-prs" hidden>
       <section class="card" aria-labelledby="h-prs">
         <div class="card-header">

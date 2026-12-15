@@ -978,14 +978,14 @@
     }
     const q24 = (((snap.quality || {}).windows || {})["24h"]) || null;
     if (q24 && q24.runs >= 10 && q24.inconclusive_rate >= 30) {
-      items.push({ tone: "amber", text: q24.inconclusive + " of " + q24.runs + " runs in 24h exited without a conclusion (" + q24.inconclusive_rate + "%)", action: () => setTab("work") });
+      items.push({ tone: "amber", text: q24.inconclusive + " of " + q24.runs + " runs in 24h exited without a conclusion (" + q24.inconclusive_rate + "%)", action: () => setTab("effectiveness") });
     }
     const mf = snap.model_floor || null;
     if (mf && (mf.hubs || []).length) {
       const badFloor = mf.hubs.filter((r) => r.status !== "ranked");
       if (badFloor.length) {
         const modelName = (mf.models && mf.models[0]) || "declared model";
-        items.push({ tone: "amber", text: "Model floor risk: " + modelName + " is not ranked/accepted on " + badFloor.length + " of " + mf.hubs_total + " hubs — relays may fail to start when the floor lands (see Work tab, Model floor watch)", action: () => setTab("work") });
+        items.push({ tone: "amber", text: "Model floor risk: " + modelName + " is not ranked/accepted on " + badFloor.length + " of " + mf.hubs_total + " hubs — relays may fail to start when the floor lands (see Effectiveness tab, Model floor watch)", action: () => setTab("effectiveness") });
       }
     }
     const gen = Date.parse(snap.generated_at || "");
@@ -1487,7 +1487,7 @@
   }
 
   function setTab(tab, focusTab = false) {
-    if (!["overview", "fleet", "work", "prs", "models"].includes(tab)) tab = "overview";
+    if (!["overview", "fleet", "work", "effectiveness", "prs", "models"].includes(tab)) tab = "overview";
     state.tab = tab;
     document.querySelectorAll("[data-tab]").forEach((b) => {
       const on = b.dataset.tab === tab;
@@ -1801,7 +1801,7 @@
   function paletteItems() {
     const snap = state.snapshot;
     const items = [];
-    const tabs = [["overview", "Overview"], ["fleet", "Fleet — relays & hives"], ["work", "Work — tasks & rollups"], ["prs", "PRs Progress"], ["models", "Models & Cost — 9Router usage"]];
+    const tabs = [["overview", "Overview"], ["fleet", "Fleet — relays & hives"], ["work", "Work — tasks & rollups"], ["effectiveness", "Effectiveness — run quality & model floor"], ["prs", "PRs Progress"], ["models", "Models & Cost — 9Router usage"]];
     for (const [id, label] of tabs) items.push({ label, hint: "View", run: () => setTab(id) });
     items.push({ label: state.paused ? "Resume auto-refresh" : "Pause auto-refresh", hint: "Action", run: () => $("pause-btn").click() });
     items.push({ label: "Refresh now", hint: "Action", run: () => fetchSnapshot(true) });
