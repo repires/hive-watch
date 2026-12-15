@@ -394,18 +394,30 @@ def normalize_relay(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def aggregate_hives(relays: list[dict[str, Any]], registry_names: dict[str, str]) -> list[dict[str, Any]]:
-    """Aggregate hive readiness and queue state across all live relays."""
+def aggregate_hives(relays: list[dict[str, Any]], registry_names: dict[str, str], policies_by_host: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Aggregate hive readiness and queue state across all live relays.
+
+    When policies_by_host is given, relays whose pinned model the hub's
+    strict allowlist blocks are counted separately: their expected
+    ``disabled`` readiness is neither an issue nor a health failure.
+    """
     hives: OrderedDict[str, dict[str, Any]] = OrderedDict()
     for relay in relays:
         for s in relay.get("subscriptions") or []:
             url = s.get("hive") or ""
             if not url:
                 continue
+            host = url.split("//", 1)[-1].split("/", 1)[0]
+            policy = (policies_by_host or {}).get(host)
+            blocked = _relay_eligible_for_policy(relay, policy) is False
             entry = hives.setdefault(
-                url, {"ready": Counter(), "queue": Counter(), "items": []}
+                url, {"ready": Counter(), "queue": Counter(), "items": [], "blocked_ready": Counter(), "blocked": 0}
             )
-            entry["ready"][str(s.get("readiness", "?"))] += 1
+            readiness = str(s.get("readiness", "?"))
+            entry["ready"][readiness] += 1
+            if blocked:
+                entry["blocked"] += 1
+                entry["blocked_ready"][readiness] += 1
             entry["queue"][str(s.get("queue_state") or "no queue result")] += 1
             if s.get("actionable_items") is not None:
                 entry["items"].append(s["actionable_items"])
@@ -415,7 +427,15 @@ def aggregate_hives(relays: list[dict[str, Any]], registry_names: dict[str, str]
         host = url.split("//", 1)[-1].split("/", 1)[0]
         total = sum(entry["ready"].values())
         connected = entry["ready"].get("connected", 0)
-        issues = {k: v for k, v in sorted(entry["ready"].items()) if k != "connected"}
+        blocked = entry.get("blocked", 0)
+        blocked_ready = entry.get("blocked_ready") or Counter()
+        issues = {
+            k: v - blocked_ready.get(k, 0)
+            for k, v in sorted(entry["ready"].items())
+            if k != "connected" and v - blocked_ready.get(k, 0) > 0
+        }
+        policy = (policies_by_host or {}).get(host)
+        eligible_total = total - blocked
         queues = [
             {"state": k, "count": v}
             for k, v in sorted(entry["queue"].items(), key=lambda kv: (kv[0] != "working", -kv[1], kv[0]))
@@ -427,8 +447,16 @@ def aggregate_hives(relays: list[dict[str, Any]], registry_names: dict[str, str]
                 "host": host,
                 "connected": connected,
                 "total": total,
-                "healthy": total > 0 and connected == total,
+                "healthy": eligible_total > 0 and connected - blocked_ready.get("connected", 0) == eligible_total,
                 "issues": issues,
+                "allow_models": list(policy.get("allow_models") or []) if policy else [],
+                "reject_unknown_models": bool(policy and policy.get("reject_unknown_models")),
+                "policy_strict": _policy_strict(policy),
+                "policy_available": policy is not None,
+                "min_reasoning_effort": policy.get("min_reasoning_effort") if policy else None,
+                "eligible_relays": eligible_total,
+                "blocked_relays": blocked,
+                "blocked_connected": blocked_ready.get("connected", 0),
                 "queues": queues,
                 "actionable_items": max(entry["items"]) if entry["items"] else None,
             }
@@ -1736,6 +1764,108 @@ def _match_effective_model(payload: dict[str, Any], declared: str) -> dict[str, 
     return None
 
 
+def _wildcard_match(text: str, pattern: str) -> bool:
+    """Port of the hub's WildcardMatch (hive pkg/config, crux/config/wildcard.go).
+
+    ``/regex/`` patterns are case-insensitive regex searches; patterns with
+    ``*`` are anchored globs (prefix/suffix anchors unless the pattern
+    starts/ends with ``*``); plain patterns are case-insensitive substrings.
+    """
+    text_l = str(text).lower()
+    pat = str(pattern).strip()
+    if len(pat) >= 2 and pat.startswith("/") and pat.endswith("/"):
+        try:
+            return re.search(pat[1:-1], text_l, re.IGNORECASE) is not None
+        except re.error:
+            return False
+    pat_l = pat.lower()
+    if "*" in pat_l:
+        parts = pat_l.split("*")
+        idx = 0
+        for part in parts:
+            if part == "":
+                continue
+            found = text_l.find(part, idx)
+            if found == -1:
+                return False
+            idx = found + len(part)
+        if not pat_l.startswith("*") and not text_l.startswith(parts[0]):
+            return False
+        if not pat_l.endswith("*") and not text_l.endswith(parts[-1]):
+            return False
+        return True
+    return pat_l in text_l
+
+def _hub_policy_from_fleet(payload: Any) -> dict[str, Any] | None:
+    """Extract a hub's contributor admission policy from its fleet payload.
+
+    Hubs that predate the policy field (v5-era snapshots) return None so
+    callers mark the policy unavailable instead of assuming open.
+    """
+    if not isinstance(payload, dict):
+        return None
+    pol = payload.get("policy")
+    if not isinstance(pol, dict):
+        return None
+    allow = pol.get("allow_models")
+    if allow is None:
+        allow_list: list[str] = []
+    elif isinstance(allow, list):
+        allow_list = [str(a) for a in allow]
+    else:
+        allow_list = [str(allow)]
+    min_effort = pol.get("min_reasoning_effort")
+    return {
+        "allow_models": allow_list,
+        "reject_unknown_models": bool(pol.get("reject_unknown_models")),
+        "min_reasoning_effort": str(min_effort) if min_effort else None,
+    }
+
+
+def _policy_strict(policy: dict[str, Any] | None) -> bool:
+    return bool(policy and policy.get("allow_models") and policy.get("reject_unknown_models"))
+
+def _model_allowed_by_policy(model: str, policy: dict[str, Any] | None) -> bool | None:
+    """Replicate the hub's checkModelAllowed; None when the policy is unknown."""
+    if policy is None:
+        return None
+    allow = policy.get("allow_models") or []
+    if not allow:
+        return True
+    if not model:
+        return not policy.get("reject_unknown_models")
+    if any(_wildcard_match(str(model), p) for p in allow):
+        return True
+    return not policy.get("reject_unknown_models")
+
+
+def _relay_declared_models(relay: dict[str, Any]) -> list[str]:
+    rotation = [str(m) for m in (relay.get("model_rotation") or []) if str(m or "").strip()]
+    if rotation:
+        return rotation
+    model = str(relay.get("model") or "")
+    return [model] if model and not model.startswith("rotation (") else []
+
+
+def _relay_eligible_for_policy(relay: dict[str, Any], policy: dict[str, Any] | None) -> bool | None:
+    """True/False when the relay may contribute under this hub policy.
+
+    Rotation relays declare the per-task model, so any allowed entry makes
+    the relay eligible; a pinned relay needs its one model allowed.
+    """
+    if policy is None:
+        return None
+    models = _relay_declared_models(relay)
+    if not models:
+        return None
+    results = [_model_allowed_by_policy(m, policy) for m in models]
+    if any(r is True for r in results):
+        return True
+    if all(r is False for r in results):
+        return False
+    return None
+
+
 def _find_token_rejections(log_samples: dict[str, str]) -> dict[str, int]:
     """Count per-hub invalid-registration-token lines in relay log samples."""
     counts: dict[str, int] = {}
@@ -1771,6 +1901,10 @@ class Collector:
         self._eff_next_attempt_at: float = 0.0
         self._eff_ok: int = 0
         self._eff_total: int = 0
+        self._pol_by_host: dict[str, Any] | None = None
+        self._pol_next_attempt_at: float = 0.0
+        self._pol_ok: int = 0
+        self._pol_total: int = 0
         self._hub_auth_at: float = 0.0
         self._hub_auth_revoked: list[dict[str, Any]] = []
         self._last_refresh: float = 0.0
@@ -2047,6 +2181,7 @@ class Collector:
         token_saver["ponytail"]["hits"] = info["telemetry"]["ponytail_hits"]
         info["token_saver"] = token_saver
         info["combo_model_count"] = len(configured_models)
+        info["combo_models"] = list(configured_models)
         return info
 
     def _fetch_registry(self) -> dict[str, str]:
@@ -2462,6 +2597,51 @@ class Collector:
             sys.stderr.flush()
         return rows_all
 
+    def _fetch_hub_policies(self, hub_urls: list[str]) -> dict[str, Any]:
+        """Fetch each hub's contributor admission policy (allowed models et al.).
+
+        GET /api/contribute/fleet carries ``policy.allow_models`` +
+        ``reject_unknown_models`` + ``min_reasoning_effort``. Hubs without
+        the endpoint or field (older versions) map to None = policy
+        unknown; eligibility stays unknown there, never assumed blocked.
+        Throttled like effective-models (2 min).
+        """
+        if not hub_urls:
+            return {}
+        cache_key = tuple(hub_urls)
+        if self._pol_by_host is not None and self._pol_next_attempt_at > time.monotonic():
+            if getattr(self, "_pol_cache_key", None) == cache_key:
+                return self._pol_by_host
+
+        def fetch_one(url: str):
+            host_ = url.split("//", 1)[-1].split("/", 1)[0]
+            req = urllib.request.Request(
+                url.rstrip("/") + "/api/contribute/fleet",
+                headers={"User-Agent": "hive-watch/1.0", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                payload = json.load(resp)
+            return host_, _hub_policy_from_fleet(payload)
+
+        by_host: dict[str, Any] = {}
+        ok = 0
+        with ThreadPoolExecutor(max_workers=min(8, len(hub_urls))) as pool:
+            futures = {pool.submit(fetch_one, u): u for u in hub_urls}
+            for fut, hub_url in futures.items():
+                host_ = hub_url.split("//", 1)[-1].split("/", 1)[0]
+                try:
+                    h2, pol = fut.result()
+                    by_host[h2] = pol
+                    ok += 1
+                except Exception:
+                    by_host[host_] = None
+        self._pol_by_host = by_host
+        self._pol_ok = ok
+        self._pol_total = len(hub_urls)
+        self._pol_cache_key = cache_key
+        self._pol_next_attempt_at = time.monotonic() + (60 if ok == 0 else 120)
+        return by_host
+
     def refresh_now(self, force_prs: bool = False) -> dict[str, Any]:
         t0 = time.monotonic()
         docker_items = self._discover_docker_relays()
@@ -2494,7 +2674,8 @@ class Collector:
             }
         )
         eff_rows = self._fetch_effective_models(hub_urls, declared_models)
-        hives = aggregate_hives(relays, registry_names)
+        policies_by_host = self._fetch_hub_policies(hub_urls)
+        hives = aggregate_hives(relays, registry_names, policies_by_host=policies_by_host)
         with self._lock:
             previous_hives = (self._snapshot or {}).get("hives")
         hives = _apply_last_known_hive_stats(hives, previous_hives)
@@ -2547,6 +2728,12 @@ class Collector:
                 if attr["primary_model"] and attr["attribution"] in ("exact", "resolved"):
                     active_model_counts[attr["primary_model"]] += 1
 
+        for r in relays:
+            r["hubs_blocked"] = [
+                host
+                for host, pol in policies_by_host.items()
+                if _relay_eligible_for_policy(r, pol) is False
+            ]
         # Strip verbose per-relay subscriptions from response payload to keep JSON compact
         relay_summaries = [{k: v for k, v in r.items() if k != "subscriptions"} for r in relays]
         counts = Counter(r["state"] for r in relay_summaries)
@@ -2742,14 +2929,25 @@ class Collector:
             intervals=concurrency_intervals,
         )
 
+        def _floor_row(row: dict[str, Any]) -> dict[str, Any]:
+            host = str(row.get("host") or "")
+            pol = policies_by_host.get(host)
+            return {
+                **row,
+                "name": registry_names.get(host) or host,
+                "allow_models": list(pol.get("allow_models") or []) if pol else [],
+                "reject_unknown_models": bool(pol and pol.get("reject_unknown_models")),
+                "policy_strict": _policy_strict(pol),
+                "policy_available": pol is not None,
+                "min_reasoning_effort": pol.get("min_reasoning_effort") if pol else None,
+                "eligible": _model_allowed_by_policy(str(row.get("model") or ""), pol),
+            }
+
         model_floor = {
             "models": declared_models,
             "hubs_ok": self._eff_ok,
             "hubs_total": self._eff_total,
-            "hubs": [
-                {**row, "name": registry_names.get(str(row.get("host") or "")) or row.get("host")}
-                for row in eff_rows
-            ],
+            "hubs": [_floor_row(row) for row in eff_rows],
         }
 
         snapshot = {
@@ -2791,6 +2989,15 @@ class Collector:
                     if self._eff_total and self._eff_ok == self._eff_total
                     else "partial"
                     if self._eff_ok
+                    else "unavailable"
+                ),
+                "hub_policies": (
+                    "skipped"
+                    if not hub_urls
+                    else "ok"
+                    if self._pol_total and self._pol_ok == self._pol_total
+                    else "partial"
+                    if self._pol_ok
                     else "unavailable"
                 ),
                 "hub_auth": "degraded" if hub_auth["revoked"] else "ok" if hub_auth_checked else "unknown",

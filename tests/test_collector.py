@@ -12,7 +12,11 @@ from app.collector import (
     Collector,
     _apply_last_known_hive_stats,
     _find_token_rejections,
+    _hub_policy_from_fleet,
     _match_effective_model,
+    _model_allowed_by_policy,
+    _relay_eligible_for_policy,
+    _wildcard_match,
     aggregate_hives,
     attribute_pr_models,
     build_usage_index,
@@ -631,7 +635,7 @@ class TestUsageIndexAndSnapshotShape(unittest.TestCase):
         ):
             snap = collector.refresh_now(force_prs=True)
 
-        self.assertEqual(set(snap["sources"]), {"docker_relays", "hive_registry", "github_prs", "ninerouter_db", "ninerouter_gateway", "hub_runs", "effective_models", "hub_auth"})
+        self.assertEqual(set(snap["sources"]), {"docker_relays", "hive_registry", "github_prs", "ninerouter_db", "ninerouter_gateway", "hub_runs", "effective_models", "hub_policies", "hub_auth"})
         self.assertEqual(snap["sources"]["hub_runs"], "skipped")
         self.assertEqual(snap["sources"]["effective_models"], "skipped")
         self.assertEqual(snap["sources"]["hub_auth"], "unknown")
@@ -1328,6 +1332,113 @@ class TestEffectiveModels(unittest.TestCase):
             rows2 = collector._fetch_effective_models(["https://school.example"], ["anthropic/claude-opus-5.5"])
             self.assertEqual(rows2[0]["status"], "ranked")
             self.assertEqual(urlopen.call_count, 4)
+
+
+class TestHubModelPolicy(unittest.TestCase):
+    KUBESTELLARISH = [r"/(claude-(opus|sonnet|fable)-5|gpt-6(\.\d+)?-(sol|astra)|gemini-4-hydrogen|muse-ember-1\.1)/"]
+
+    def test_wildcard_regex_case_insensitive_search(self) -> None:
+        pat = self.KUBESTELLARISH[0]
+        self.assertTrue(_wildcard_match("9router/openrouter/meta/muse-ember-1.1:free", pat))
+        self.assertTrue(_wildcard_match("Anthropic/Claude-Opus-5.5", pat))
+        self.assertFalse(_wildcard_match("9router/nvidia/nemotron-3-ultra-550b-a55b", pat))
+        self.assertFalse(_wildcard_match("anything", "/[invalid/"))
+
+    def test_wildcard_plain_substring_and_glob(self) -> None:
+        self.assertTrue(_wildcard_match("9Router/Hive-Free", "hive-free"))
+        self.assertTrue(_wildcard_match("claude-opus-5.5", "opus"))
+        self.assertFalse(_wildcard_match("claude-opus-5.5", "sonnet"))
+        self.assertTrue(_wildcard_match("openrouter/meta/muse-ember-1.1:free", "*muse*"))
+        self.assertTrue(_wildcard_match("meta/muse", "meta*muse"))
+        self.assertTrue(_wildcard_match("meta/muse-ember", "meta*muse*"))
+        self.assertFalse(_wildcard_match("meta/muse-ember", "meta*muse"))
+        self.assertFalse(_wildcard_match("meta/muse-ember", "*meta*muse-extra"))
+
+    def test_model_allowed_replicates_hub_check(self) -> None:
+        strict = {"allow_models": self.KUBESTELLARISH, "reject_unknown_models": True, "min_reasoning_effort": "low"}
+        lax = {"allow_models": self.KUBESTELLARISH, "reject_unknown_models": False, "min_reasoning_effort": None}
+        open_policy = {"allow_models": [], "reject_unknown_models": False, "min_reasoning_effort": None}
+        self.assertIsNone(_model_allowed_by_policy("9router/hive-free", None))
+        self.assertTrue(_model_allowed_by_policy("9router/openrouter/meta/muse-ember-1.1:free", strict))
+        self.assertFalse(_model_allowed_by_policy("9router/nvidia/nemotron-3-ultra-550b-a55b", strict))
+        self.assertTrue(_model_allowed_by_policy("9router/nvidia/nemotron-3-ultra-550b-a55b", lax))
+        self.assertTrue(_model_allowed_by_policy("anything", open_policy))
+        self.assertFalse(_model_allowed_by_policy("", strict))
+        self.assertTrue(_model_allowed_by_policy("", lax))
+
+    def test_hub_policy_from_fleet_payload(self) -> None:
+        payload = {"policy": {"allow_models": self.KUBESTELLARISH, "reject_unknown_models": True,
+                              "min_reasoning_effort": "low", "suspended": False}}
+        pol = _hub_policy_from_fleet(payload)
+        self.assertEqual(pol["allow_models"], self.KUBESTELLARISH)
+        self.assertTrue(pol["reject_unknown_models"])
+        self.assertEqual(pol["min_reasoning_effort"], "low")
+        open_pol = _hub_policy_from_fleet({"policy": {"allow_models": None, "reject_unknown_models": False}})
+        self.assertEqual(open_pol["allow_models"], [])
+        self.assertIsNone(_hub_policy_from_fleet({}))
+        self.assertIsNone(_hub_policy_from_fleet({"policy": None}))
+        self.assertIsNone(_hub_policy_from_fleet({"clankers": []}))
+
+    def test_relay_eligibility_rotation_any_match(self) -> None:
+        strict = {"allow_models": self.KUBESTELLARISH, "reject_unknown_models": True, "min_reasoning_effort": None}
+        muse = {"model": "9router/openrouter/meta/muse-ember-1.1:free", "model_rotation": []}
+        nemo = {"model": "9router/nvidia/nemotron-3-ultra-550b-a55b", "model_rotation": []}
+        rot = {"model": "rotation (2 models)", "model_rotation": ["9router/nvidia/nemotron-3-ultra-550b-a55b", "9router/openrouter/meta/muse-ember-1.1:free"]}
+        self.assertTrue(_relay_eligible_for_policy(muse, strict))
+        self.assertFalse(_relay_eligible_for_policy(nemo, strict))
+        self.assertTrue(_relay_eligible_for_policy(rot, strict))
+        self.assertIsNone(_relay_eligible_for_policy(muse, None))
+
+    def test_aggregate_hives_policy_fields_and_expected_disabled(self) -> None:
+        def relay(name, model, subs):
+            return {"name": name, "model": model, "model_rotation": [], "subscriptions": subs}
+        def sub(host, readiness):
+            return {"hive": f"wss://{host}/contribute", "readiness": readiness, "queue_state": "no-match"}
+        relays = [
+            relay("hive-omp-relay-1", "9router/openrouter/meta/muse-ember-1.1:free",
+                  [sub("k.example", "connected"), sub("s.example", "connected")]),
+            relay("hive-omp-relay-2", "9router/nvidia/nemotron-3-ultra-550b-a55b",
+                  [sub("k.example", "disabled"), sub("s.example", "connected")]),
+        ]
+        policies = {
+            "k.example": {"allow_models": self.KUBESTELLARISH, "reject_unknown_models": True, "min_reasoning_effort": "low"},
+            "s.example": {"allow_models": [], "reject_unknown_models": False, "min_reasoning_effort": None},
+        }
+        hives = {h["host"]: h for h in aggregate_hives(relays, {}, policies_by_host=policies)}
+        k = hives["k.example"]
+        self.assertEqual(k["allow_models"], self.KUBESTELLARISH)
+        self.assertTrue(k["policy_strict"])
+        self.assertTrue(k["policy_available"])
+        self.assertEqual(k["eligible_relays"], 1)
+        self.assertEqual(k["blocked_relays"], 1)
+        self.assertTrue(k["healthy"])  # expected-disabled is not an issue
+        self.assertEqual(k["issues"], {})
+        s = hives["s.example"]
+        self.assertFalse(s["policy_strict"])
+        self.assertEqual(s["eligible_relays"], 2)
+        self.assertEqual(s["blocked_relays"], 0)
+
+    def test_fetch_hub_policies_throttled_and_unavailable(self) -> None:
+        import json as json_mod
+        from unittest.mock import MagicMock
+
+        def ctx_for(payload):
+            ctx = MagicMock()
+            ctx.__enter__.return_value.read.return_value = json_mod.dumps(payload).encode()
+            return ctx
+
+        collector = Collector(Config())
+        fleet = {"policy": {"allow_models": self.KUBESTELLARISH, "reject_unknown_models": True}}
+        with patch("app.collector.urllib.request.urlopen", return_value=ctx_for(fleet)) as urlopen:
+            pols = collector._fetch_hub_policies(["https://k.example"])
+            self.assertTrue(pols["k.example"]["reject_unknown_models"])
+            again = collector._fetch_hub_policies(["https://k.example"])
+            self.assertEqual(again, pols)
+            self.assertEqual(urlopen.call_count, 1)
+        collector2 = Collector(Config())
+        with patch("app.collector.urllib.request.urlopen", side_effect=OSError("down")):
+            pols2 = collector2._fetch_hub_policies(["https://old.example"])
+            self.assertIsNone(pols2["old.example"])
 
 
 class TestTokenRejections(unittest.TestCase):

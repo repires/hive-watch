@@ -651,6 +651,40 @@
       panel.appendChild(card);
     };
     renderModelHealth();
+    const renderComboPins = () => {
+      const panel = document.querySelector('[data-panel="models"]');
+      if (!panel) return;
+      const prior = document.getElementById("h-combo-pins");
+      if (prior) prior.closest("section.card")?.remove();
+      const combo = nr.combo_models || (tel.models || []).filter((m) => m.in_combo).map((m) => m.id);
+      const norm = (s) => { const p = String(s || "").split("/"); return p.length > 2 && p[0] === p[1] ? p.slice(1).join("/") : String(s || ""); };
+      const pinCounts = {};
+      for (const r of snap.relays || []) {
+        const key = norm(String(r.model || "").replace(/^9router\//, ""));
+        if (key && !key.startsWith("rotation (")) pinCounts[key] = (pinCounts[key] || 0) + 1;
+        for (const rot of r.model_rotation || []) {
+          const rk = norm(String(rot).replace(/^9router\//, ""));
+          if (rk) pinCounts[rk] = (pinCounts[rk] || 0) + 1;
+        }
+      }
+      const comboSet = new Set(combo.map(norm));
+      const chips = combo.map((cid) => {
+        const n = pinCounts[norm(cid)] || 0;
+        return el("span", { class: `pill ${n ? "pill-sky" : "pill-muted"} mono`, title: cid },
+          norm(cid) + (n ? ` · pinned on ${n} relay${n === 1 ? "" : "s"}` : " · combo only"));
+      });
+      const outside = Object.keys(pinCounts).filter((m) => !comboSet.has(m));
+      const card = el("section", { class: "card", "aria-labelledby": "h-combo-pins" },
+        el("div", { class: "card-header" },
+          el("div", { class: "card-title-group" },
+            el("h2", { id: "h-combo-pins" }, `Pinned in router combo (${nr.combo_name || "combo"})`),
+            el("span", { class: "meta-text" }, `strategy: ${nr.combo_strategy || "?"} · ${combo.length} models configured in 9Router`))),
+        el("p", { class: "meta-text" }, "Models configured in the 9Router combo. “Pinned on N relays” = relays whose declared AGENT_MODEL is that model via the router; combo-only models serve shared-pool rotation and no relay is pinned to them."),
+        el("div", { style: "display:flex;gap:6px;flex-wrap:wrap" }, ...(chips.length ? chips : [el("span", { class: "meta-text" }, "No combo models reported by the gateway yet")])),
+        outside.length ? el("p", { class: "meta-text" }, "Pinned on relays but not in the router combo: " + outside.join(", ")) : null);
+      panel.appendChild(card);
+    };
+    renderComboPins();
     if (!rows.length) {
       tbody.appendChild(el("tr", {}, el("td", { colspan: 9, class: "empty-cell" }, mq ? "No models match search" : "No model usage yet")));
       return;
@@ -695,7 +729,7 @@
     renderModelHealth();
   }
 
-  function openRelayDialog(relay, openerFkey = `relay:${relay.name}`) {
+  function openRelayDialog(relay, openerFkey = `relay:${relay.name}`, hiveNames = null) {
     state.dialogOpenerFkey = openerFkey;
     const dlg = $("relay-dialog");
     $("dialog-title").textContent = relay.name;
@@ -709,6 +743,12 @@
       el("dt", {}, "Hives Ready"), el("dd", { class: "mono" }, `${relay.hives_ready}/${relay.hives_total}`),
       el("dt", {}, "Subagents running"), el("dd", { class: "mono" }, String(relay.subagents))
     );
+    if ((relay.hubs_blocked || []).length) {
+      dl.appendChild(el("dt", {}, "Hubs this pin cannot join"));
+      dl.appendChild(el("dd", { class: "mono" }, relay.hubs_blocked.map((h) => (hiveNames && hiveNames[h]) || h).join(", ")));
+      dl.appendChild(el("dt", {}, "Hub connection"));
+      dl.appendChild(el("dd", {}, "Disabled on blocked hubs by sync_hub_model_policy.py; hub also rejects this model at connect"));
+    }
     if (relay.started_at) {
       dl.appendChild(el("dt", {}, "Relay since"));
       dl.appendChild(el("dd", { class: "mono" }, el("time", { datetime: relay.started_at, title: relay.started_at }, formatAgo(relay.started_at))));
@@ -793,6 +833,7 @@
   }
 
   function renderRelays(snap) {
+    const hiveNames = Object.fromEntries((snap.hives || []).map((h) => [h.host, h.name]));
     const q = state.relaySearch.trim().toLowerCase();
     const list = (snap.relays || []).filter((r) => {
       if (state.relayFilter !== "all" && r.state !== state.relayFilter) return false;
@@ -822,7 +863,10 @@
     }
     const pinsEl = $("relay-pins-summary");
     if (pinsEl) {
-      pinsEl.textContent = "Pinned models: " + Object.entries(pinCounts).sort((a, b) => b[1] - a[1]).map(([m, n]) => m.replace(/^9router\//, "") + " ×" + n).join(" · ");
+      const blockedRelays = allRelays.filter((r) => (r.hubs_blocked || []).length);
+      const blockedHosts = new Set(blockedRelays.flatMap((r) => r.hubs_blocked || []));
+      pinsEl.textContent = "Pinned models: " + Object.entries(pinCounts).sort((a, b) => b[1] - a[1]).map(([m, n]) => m.replace(/^9router\//, "") + " ×" + n).join(" · ")
+        + (blockedRelays.length ? ` · ⚠ ${blockedRelays.length} relay(s) pinned to models blocked on ${blockedHosts.size} strict hub(s) — must not connect there` : "");
     }
     const tbody = $("relays-body");
     tbody.replaceChildren();
@@ -843,12 +887,14 @@
           )
         : el("span", { class: `pill pill-${stateTone}` }, r.state_label);
 
-      const tr = el("tr", { class: "clickable", onclick: () => openRelayDialog(r) },
-        el("td", { class: "mono" }, el("button", { type: "button", class: "relay-name-btn mono", "data-fkey": `relay:${r.name}`, "aria-label": `Relay details for ${r.name}`, onclick: (e) => { e.stopPropagation(); openRelayDialog(r); } }, r.name)),
+      const tr = el("tr", { class: "clickable", onclick: () => openRelayDialog(r, undefined, hiveNames) },
+        el("td", { class: "mono" }, el("button", { type: "button", class: "relay-name-btn mono", "data-fkey": `relay:${r.name}`, "aria-label": `Relay details for ${r.name}`, onclick: (e) => { e.stopPropagation(); openRelayDialog(r, undefined, hiveNames); } }, r.name)),
         el("td", {}, el("span", { class: `pill pill-${hiveTone} mono` }, `${r.hives_ready}/${r.hives_total}`)),
         el("td", {}, statusCell),
         el("td", { class: "num mono col-optional" }, r.subagents ? String(r.subagents) : "—"),
-        el("td", { class: "mono col-optional", title: r.model || "" }, r.model ? r.model.replace(/^9router\//, "") : "—")
+        el("td", { class: "mono col-optional", title: (r.model || "") + ((r.hubs_blocked || []).length ? " — blocked on: " + r.hubs_blocked.join(", ") : "") },
+          r.model ? r.model.replace(/^9router\//, "") : "—",
+          (r.hubs_blocked || []).length ? el("span", { class: "pill pill-red", style: "margin-left:6px" }, `blocked on ${r.hubs_blocked.length} hub(s)`) : null)
       );
       tbody.appendChild(tr);
     }
@@ -952,6 +998,15 @@
       if (revokedHosts.has(h.host)) {
         linkWrap.appendChild(el("span", { class: "pill pill-amber", title: "Registration token rejected by this hub (known revoked pending model decision; see relay logs)" }, "token rejected"));
       }
+      if (h.policy_strict) {
+        linkWrap.appendChild(el("span", { class: "pill pill-red", title: "Strict model allowlist: " + (h.allow_models || []).join(", ") + " — " + (h.eligible_relays ?? "?") + "/" + h.total + " relays eligible, " + (h.blocked_relays ?? 0) + " blocked" }, "strict allowlist"));
+        linkWrap.appendChild(el("span", { class: "pill pill-sky", title: "Relays whose pinned model this hub allows" }, `${h.eligible_relays ?? "?"}/${h.total} eligible`));
+      } else if (!h.policy_available) {
+        linkWrap.appendChild(el("span", { class: "pill pill-muted", title: "Hub does not publish its model policy (older version) — eligibility unknown" }, "policy unknown"));
+      }
+      if (h.blocked_connected) {
+        linkWrap.appendChild(el("span", { class: "pill pill-red", title: "Relay(s) with a blocked pinned model are still connected here — run sync_hub_model_policy.py --apply" }, `blocked×${h.blocked_connected} connected`));
+      }
       const qWrap = el("div", { style: "display:flex;gap:4px;flex-wrap:wrap" });
         for (const q of (h.queues || []).slice(0, 3)) {
           const tone = q.state === "working" ? "green" : q.state.startsWith("filtered:") ? "amber" : "muted";
@@ -1025,6 +1080,10 @@
       if (badHosts.length) {
         items.push({ tone: "amber", text: "Model floor risk: no declared model is ranked/accepted on " + badHosts.length + " of " + mf.hubs_total + " hubs — relays may fail to start there when the floor lands (see Effectiveness tab, Model floor watch)", action: () => setTab("effectiveness") });
       }
+    }
+    const blockedConnected = (snap.hives || []).reduce((acc, h) => acc + (h.blocked_connected || 0), 0);
+    if (blockedConnected) {
+      items.push({ tone: "amber", text: blockedConnected + " relay connection(s) to strict hub(s) their pinned model cannot join — run sync_hub_model_policy.py --apply on Matrix (see Effectiveness tab)", action: () => setTab("fleet") });
     }
     const gen = Date.parse(snap.generated_at || "");
     if (!Number.isNaN(gen) && (Date.now() - gen) / 1000 > staleThresholdSec(snap)) {
@@ -1207,8 +1266,9 @@
     if (mf2 && (mf2.hubs || []).length) {
       const byModel = {};
       mf2.hubs.forEach((r) => {
-        const e = byModel[r.model] || (byModel[r.model] = { model: r.model, ranked: 0, insufficient: 0, absent: 0, unavailable: 0, accepted: "" });
+        const e = byModel[r.model] || (byModel[r.model] = { model: r.model, ranked: 0, insufficient: 0, absent: 0, unavailable: 0, blocked: 0, accepted: "" });
         e[r.status] = (e[r.status] || 0) + 1;
+        if (r.eligible === false) e.blocked += 1;
         if (!e.accepted && (r.accepted_top || []).length) e.accepted = r.accepted_top.join(", ");
       });
       const mfRows = Object.values(byModel).map((e) => el("tr", {},
@@ -1217,8 +1277,9 @@
         el("td", { class: "num mono" }, String(e.insufficient)),
         el("td", { class: "num mono" }, String(e.absent)),
         el("td", { class: "num mono" }, String(e.unavailable || 0)),
+        el("td", { class: "num mono" }, e.blocked ? String(e.blocked) : "—"),
         el("td", {}, e.accepted || "—")));
-      const mfHeads = ["Declared model", "Ranked hubs", "Insufficient", "Absent", "Unavailable", "Accepted examples"];
+      const mfHeads = ["Declared model", "Ranked hubs", "Insufficient", "Absent", "Unavailable", "Strict-blocked hubs", "Accepted examples"];
       breakdown.appendChild(el("div", {},
         el("h3", {}, "Model floor watch — declared model vs hub ranked list (hubs " + mf2.hubs_ok + "/" + mf2.hubs_total + ")"),
         el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Model floor watch" },
@@ -1230,18 +1291,30 @@
       breakdown.appendChild(el("p", { class: "meta-text" }, "Hub API versions seen: " + (apiVersions.length ? apiVersions.join(", ") : "unknown") + " (served SHAs: " + (servedShas.length ? servedShas.slice(0, 6).join(", ") + (servedShas.length > 6 ? " +" + (servedShas.length - 6) + " more" : "") : "unknown") + "). Hubs without effective-models (older versions) show unavailable and are excluded from the floor-risk count; resolved_model/model_source fields are additive — older hubs ignore them."));
       const pinsByHub = {};
       mf2.hubs.forEach((r) => {
-        const e = pinsByHub[r.host] || (pinsByHub[r.host] = { host: r.host, name: r.name || r.host, accepted: r.accepted_top || [], pins: [] });
+        const e = pinsByHub[r.host] || (pinsByHub[r.host] = { host: r.host, name: r.name || r.host, accepted: r.accepted_top || [], allowModels: r.allow_models || [], policyStrict: !!r.policy_strict, policyAvailable: !!r.policy_available, rejectUnknown: !!r.reject_unknown_models, minEffort: r.min_reasoning_effort || null, pins: [] });
         e.pins.push(r);
       });
       const pinChip = (r) => {
         const short = String(r.model || "").replace(/^9router\//, "");
-        const cls = r.status === "ranked" ? "pill pill-green" : r.status === "insufficient" ? "pill pill-amber" : r.status === "absent" ? "pill pill-red" : "pill pill-muted";
-        const sym = r.status === "ranked" ? "✓" : r.status === "insufficient" ? "insufficient" : r.status === "absent" ? "absent" : "unavailable";
-        return el("span", { class: cls, title: r.model + " — " + r.status + " on this hub" }, short + " " + sym);
+        const blocked = r.eligible === false;
+        const cls = blocked ? "pill pill-red" : r.status === "ranked" ? "pill pill-green" : r.status === "insufficient" ? "pill pill-amber" : r.status === "absent" ? "pill pill-red" : "pill pill-muted";
+        const sym = r.status === "ranked" ? "✓ ranked" : r.status === "insufficient" ? "insufficient" : r.status === "absent" ? "absent" : "unavailable";
+        const elig = blocked ? " · blocked here" : r.eligible === true && r.policy_strict ? " · allowed here" : "";
+        return el("span", { class: cls, title: r.model + " — " + r.status + " on this hub" + (blocked ? "; hub allowlist rejects this model when strict (relay must not connect here)" : "") }, short + " " + sym + elig);
+      };
+      const policyCell = (h2) => {
+        if (!h2.policyAvailable) return el("span", { class: "pill pill-muted", title: "This hub does not publish its admission policy (older version) — eligibility unknown, never assumed blocked" }, "policy unknown");
+        if (h2.policyStrict) return el("span", { class: "mono", style: "font-size:12px" },
+          el("span", { class: "pill pill-red" }, "strict allowlist"),
+          " " + (h2.allowModels || []).join(", ") + (h2.minEffort ? " · min effort: " + h2.minEffort : ""));
+        if ((h2.allowModels || []).length) return el("span", { class: "mono", style: "font-size:12px" },
+          el("span", { class: "pill pill-amber", title: "Allowlist set but hub does not reject unknown models — non-matching models still connect" }, "allowlist (non-rejecting)"),
+          " " + h2.allowModels.join(", "));
+        return el("span", { class: "pill pill-green", title: "No model restriction configured on this hub" }, "any model");
       };
       const pinsRows = Object.values(pinsByHub).sort((a, b) => String(a.name).localeCompare(String(b.name))).map((h2) => el("tr", {},
         el("td", {}, h2.name),
-        el("td", {}, (h2.accepted || []).join(", ") || "—"),
+        el("td", {}, policyCell(h2), (h2.accepted || []).length ? el("div", { class: "meta-text", style: "font-size:11px" }, "ranked here: " + h2.accepted.join(", ")) : null),
         el("td", {}, ...h2.pins.map(pinChip))));
       breakdown.appendChild(el("div", {},
         el("h3", {}, "Our pinned models vs what each connected hive ranks/accepts"),
@@ -1249,10 +1322,10 @@
           el("table", { class: "data-table" },
             el("thead", {}, el("tr", {},
               el("th", { scope: "col" }, "Hive"),
-              el("th", { scope: "col" }, "Ranked/accepted here"),
+              el("th", { scope: "col" }, "Hub model policy (settings)"),
               el("th", { scope: "col" }, "Our pins on this hub"))),
             el("tbody", {}, ...pinsRows)))));
-      breakdown.appendChild(el("p", { class: "meta-text" }, "Green = our pinned model is ranked on that hive. Amber/red = not ranked there — refused at contributor start once that hive enforces its floor. Keep pins to models ranked on the hives we connect to."));
+      breakdown.appendChild(el("p", { class: "meta-text" }, "Hub policy comes from each hive’s settings (GET /api/contribute/fleet policy: allow_models + reject_unknown_models). Strict = the hub rejects non-matching declared models at connect, so relays pinned to a blocked model must not connect there (sync script disables those hubs per relay). Ranked/insufficient/absent is the separate effectiveness ranking. Hubs without a published policy show “policy unknown” and are never treated as blocked."));
     }
     const covStart = q.coverage_start ? fmtBucket(q.coverage_start, true) : "—";
     noteEl.textContent = "Deterministic measures only — hub terminal records, GitHub artifacts, and gateway logs; no AI evaluates agent output. Concluded = hub verdict/headless completion OR a verified GitHub artifact (matched PR, pr_opened event, or comment event). Inconclusive = hub idle exit (chrome_idle, exited without a conclusion) with no verified artifact. Relay-reported successes without a verified artifact are not counted as concluded. Fast-exit = under 120s. Comment verification uses the recent GitHub events feed (partial coverage: " + q.comment_events + " events). † window reaches before retained history (starts " + covStart + "). Coverage: " + q.hubs_ok + "/" + q.hubs_total + " hubs (" + q.hub_runs + " hub runs), " + q.local_runs + " local runs.";
@@ -1286,7 +1359,7 @@
         refNode,
         t.hub ? el("span", { class: "pill pill-sky", title: "Hive hub" }, t.hub) : null,
         t.primary_model ? formatModelBadge(t.primary_model, t.models, t.model_attribution, t.model_scope) : null,
-        el("button", { type: "button", class: "relay-name-btn mono", "data-fkey": `current-relay:${r.name}`, "aria-label": `Relay details for ${r.name}`, onclick: (e) => { e.stopPropagation(); openRelayDialog(r, `current-relay:${r.name}`); } }, r.name),
+        el("button", { type: "button", class: "relay-name-btn mono", "data-fkey": `current-relay:${r.name}`, "aria-label": `Relay details for ${r.name}`, onclick: (e) => { e.stopPropagation(); openRelayDialog(r, `current-relay:${r.name}`, Object.fromEntries((snap.hives || []).map((h) => [h.host, h.name]))); } }, r.name),
         el("span", { class: "meta-text mono", title: "Hives connected" }, `${r.hives_ready}/${r.hives_total} hives`),
         subagentPill(t.subagents || r.subagents, r.subagents),
         elapsed));
