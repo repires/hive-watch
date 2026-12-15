@@ -1262,6 +1262,7 @@ def compute_quality(
     registry_names: dict[str, str] | None = None,
     hubs_ok: int = 0,
     hubs_total: int = 0,
+    intervals: list | None = None,
 ) -> dict[str, Any]:
     """Per-run conclusion quality from local activity, hub records, GitHub.
 
@@ -1331,6 +1332,16 @@ def compute_quality(
             duration = float(local["duration_sec"])
         return {
             "ts": end,
+            "start": start,
+            "repo": repo,
+            "kind": (local or {}).get("kind"),
+            "effort": (hub or {}).get("effort"),
+            "repeat_offer_count": (hub or {}).get("repeat_offer_count"),
+            "input_tokens": (hub or {}).get("input_tokens"),
+            "reason": (hub or {}).get("reason"),
+            "verdict_reason": (hub or {}).get("verdict_reason"),
+            "failure_kind": (hub or {}).get("failure_kind"),
+            "abandon_cause": (hub or {}).get("abandon_cause"),
             "relay": (local or {}).get("relay"),
             "hub_host": (hub or {}).get("_hub_host"),
             "hub_class": hub_class,
@@ -1464,6 +1475,182 @@ def compute_quality(
     ]
     relays_out.sort(key=lambda e: (-e["inconclusive"], -e["runs"], e["name"]))
 
+    interval_pairs: list[tuple[dt.datetime, dt.datetime]] = []
+    for iv in intervals or []:
+        try:
+            interval_pairs.append((iv[0], iv[1]))
+        except Exception:
+            continue
+    conc_coverage_start = min((s for s, _e in interval_pairs), default=None)
+    for row in merged:
+        st = row.get("start")
+        if interval_pairs and st is not None and conc_coverage_start is not None and st >= conc_coverage_start:
+            c = sum(1 for s, e in interval_pairs if s <= st and st < e)
+            row["conc_bucket"] = "15+" if c >= 15 else "10-14" if c >= 10 else "5-9" if c >= 5 else "0-4"
+        else:
+            row["conc_bucket"] = None
+
+    def _reason_group(row: dict[str, Any]) -> str:
+        if row["hub_class"] == "inconclusive_idle":
+            return "idle_no_conclusion"
+        if row["hub_class"] == "abandoned":
+            return "abandoned_" + str(row.get("abandon_cause") or "unknown")
+        if row["local_class"] == "failed":
+            reason = str(row.get("reason") or "").lower()
+            if "no pane activity" in reason or "no observed progress" in reason or "not visibly working" in reason:
+                return "no_pane_activity"
+            if "prompt may not have been submitted" in reason or "pane went idle before" in reason:
+                return "prompt_not_submitted"
+            if "deadline" in reason:
+                return "deadline"
+            if "exited with error" in reason:
+                return "cli_error_exit"
+            if row.get("failure_kind") == "environment":
+                return "env_failure_other"
+            return "failed_other"
+        if row["local_class"] == "cancelled":
+            return "cancelled"
+        return "unverified_success"
+
+    def _row_class(row: dict[str, Any]) -> str:
+        if row["concluded"]:
+            return "concluded"
+        if row["inconclusive"]:
+            return "inconclusive"
+        if row["local_class"] in ("failed", "abandoned", "cancelled"):
+            return row["local_class"]
+        return "other"
+
+    def _cohort(rows: list[dict[str, Any]], keyfn) -> list[dict[str, Any]]:
+        groups: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            key = str(keyfn(row))
+            entry = groups.setdefault(key, {"key": key, "runs": 0, "concluded": 0, "inconclusive": 0, "failed": 0, "abandoned": 0})
+            entry["runs"] += 1
+            cls = _row_class(row)
+            if cls == "concluded":
+                entry["concluded"] += 1
+            elif cls == "inconclusive":
+                entry["inconclusive"] += 1
+            elif cls == "failed":
+                entry["failed"] += 1
+            elif cls == "abandoned":
+                entry["abandoned"] += 1
+        out = []
+        for entry in groups.values():
+            entry["concluded_rate"] = round(entry["concluded"] / entry["runs"] * 100, 1) if entry["runs"] else 0.0
+            out.append(entry)
+        return out
+
+    def _culprits_for(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        bad = [r for r in rows if not r["concluded"]]
+        reason_counts = Counter(_reason_group(r) for r in bad)
+        reasons = [
+            {"group": g, "count": n, "pct_of_non_concluded": round(n / len(bad) * 100, 1) if bad else 0.0}
+            for g, n in reason_counts.most_common()
+        ]
+        text_counts: Counter[str] = Counter()
+        for r in bad:
+            txt = str(r.get("reason") or r.get("verdict_reason") or "")[:120]
+            if txt:
+                text_counts[txt] += 1
+        top_reasons = [{"text": t, "count": n} for t, n in text_counts.most_common(5)]
+
+        def dur_bucket(r: dict[str, Any]) -> str:
+            d = r["duration_s"]
+            if d is None:
+                return "unknown"
+            if d >= 7200:
+                return "over120m"
+            if d >= 1800:
+                return "30-120m"
+            if d >= 600:
+                return "10-30m"
+            if d >= 120:
+                return "2-10m"
+            return "under2m"
+
+        duration_order = ["under2m", "2-10m", "10-30m", "30-120m", "over120m", "unknown"]
+        by_duration_map = {e["key"]: e for e in _cohort(rows, dur_bucket)}
+        by_duration = [by_duration_map[k] for k in duration_order if k in by_duration_map]
+        by_effort = sorted(_cohort(rows, lambda r: r.get("effort") or "unknown"), key=lambda e: -e["runs"])
+        by_repeat = _cohort(rows, lambda r: "repeat>=5" if (r.get("repeat_offer_count") or 0) >= 5 else "repeat<5")
+        conc_map = {e["key"]: e for e in _cohort(rows, lambda r: r.get("conc_bucket") or "no-coverage")}
+        by_concurrency = [conc_map[k] for k in ["0-4", "5-9", "10-14", "15+", "no-coverage"] if k in conc_map]
+
+        tokens_by_class = {}
+        for cls in ("concluded", "inconclusive", "failed", "abandoned"):
+            vals = [float(r["input_tokens"]) for r in rows if r.get("input_tokens") is not None and _row_class(r) == cls]
+            tokens_by_class[cls] = {"n": len(vals), "median_input_tokens": _median(vals)}
+
+        repo_cohort = _cohort(rows, lambda r: r.get("repo") or "unknown")
+        top_repos = sorted(repo_cohort, key=lambda e: (-(e["runs"] - e["concluded"]), -e["runs"]))[:8]
+
+        hints: list[str] = []
+        if reasons and bad:
+            top = reasons[0]
+            if top["pct_of_non_concluded"] >= 40:
+                label = {
+                    "unverified_success": "unverified_success (relay-reported successes with no hub record and no verified artifact)",
+                    "idle_no_conclusion": "idle_no_conclusion (exited without a conclusion)",
+                }.get(top["group"], top["group"])
+                hints.append(
+                    "Dominant non-concluded mode: " + label + " accounts for " + str(top["count"])
+                    + " runs (" + str(top["pct_of_non_concluded"]) + "% of non-concluded)."
+                )
+        eff = [e for e in by_effort if e["runs"] >= 20]
+        if len(eff) >= 2:
+            best = max(eff, key=lambda e: e["concluded_rate"])
+            worst = min(eff, key=lambda e: e["concluded_rate"])
+            if best["concluded_rate"] - worst["concluded_rate"] >= 15:
+                hints.append(
+                    "Effort cohort split: effort=" + best["key"] + " concluded " + str(best["concluded_rate"])
+                    + "% vs effort=" + worst["key"] + " " + str(worst["concluded_rate"])
+                    + "% — likely a relay config/version cohort effect; check what changed between cohorts."
+                )
+        inc_tok = tokens_by_class["inconclusive"]["median_input_tokens"]
+        con_tok = tokens_by_class["concluded"]["median_input_tokens"]
+        if inc_tok and con_tok and inc_tok >= 3 * con_tok:
+            hints.append(
+                "Inconclusive runs burn " + str(round(inc_tok / con_tok, 1))
+                + "x the median input tokens of concluded runs before exiting without a conclusion."
+            )
+        long_rows = [r for r in rows if r["duration_s"] is not None and r["duration_s"] >= 1800]
+        if len(long_rows) >= 20:
+            long_rate = round(sum(1 for r in long_rows if r["concluded"]) / len(long_rows) * 100, 1)
+            if 10 >= long_rate:
+                hints.append(
+                    "Runs over 30m conclude only " + str(long_rate) + "% of the time — long-run stall/drift pattern."
+                )
+        lo = conc_map.get("0-4")
+        hi = conc_map.get("15+") or conc_map.get("10-14")
+        if lo and hi and lo["runs"] >= 15 and hi["runs"] >= 15:
+            bad_lo = 100 - lo["concluded_rate"]
+            bad_hi = 100 - hi["concluded_rate"]
+            if bad_hi - bad_lo >= 15:
+                hints.append(
+                    "Runs starting at fleet concurrency " + hi["key"] + " are non-concluded " + str(round(bad_hi, 1))
+                    + "% vs " + str(round(bad_lo, 1)) + "% at 0-4 — pool-pressure correlation (verify coverage before acting)."
+                )
+        return {
+            "bad_runs": len(bad),
+            "reasons": reasons,
+            "top_reasons": top_reasons,
+            "by_effort": by_effort,
+            "by_duration": by_duration,
+            "by_repeat": by_repeat,
+            "by_concurrency": by_concurrency,
+            "tokens_by_class": tokens_by_class,
+            "top_repos": top_repos,
+            "hints": hints,
+        }
+
+    culprits: dict[str, Any] = {}
+    for ckey in ("today", "24h", "7d", "all"):
+        ccut = cutoffs[ckey]
+        crows = [r for r in merged if r["ts"] is not None and (ccut is None or r["ts"] >= ccut)]
+        culprits[ckey] = _culprits_for(crows)
+
     return {
         "coverage_start": _iso_ms(coverage_start) if coverage_start else None,
         "coverage_end": _iso_ms(now),
@@ -1476,6 +1663,7 @@ def compute_quality(
         "windows": {key: window_metrics(cutoff) for key, cutoff in cutoffs.items()},
         "hubs": hubs,
         "relays": relays_out,
+        "culprits": culprits,
     }
 
 
@@ -1986,6 +2174,11 @@ class Collector:
             for raw in payload.get("runs") or []:
                 if str(raw.get("username") or "").lower() != author.lower():
                     continue
+                usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
+                executor_usage = usage.get("executor") if isinstance(usage.get("executor"), dict) else {}
+                input_tokens = executor_usage.get("input_tokens")
+                if input_tokens is None and isinstance(raw.get("token_usage"), dict):
+                    input_tokens = raw["token_usage"].get("executor")
                 slim.append(
                     {
                         "task_id": str(raw.get("task_id") or ""),
@@ -1995,9 +2188,9 @@ class Collector:
                         "outcome": raw.get("outcome"),
                         "completion_signal": raw.get("completion_signal"),
                         "verdict": raw.get("verdict"),
-                        "verdict_reason": str(raw.get("verdict_reason") or "")[:240] or None,
+                        "verdict_reason": re.sub(r"\x1b\[[0-9;]*m", "", str(raw.get("verdict_reason") or ""))[:240] or None,
                         "failure_kind": raw.get("failure_kind"),
-                        "reason": str(raw.get("reason") or "")[:240] or None,
+                        "reason": re.sub(r"\x1b\[[0-9;]*m", "", str(raw.get("reason") or ""))[:240] or None,
                         "scenario": raw.get("scenario"),
                         "abandon_cause": raw.get("abandon_cause"),
                         "duration_s": raw.get("duration_s"),
@@ -2005,6 +2198,9 @@ class Collector:
                         "pr_url": raw.get("pr_url"),
                         "model": raw.get("model"),
                         "backend": raw.get("backend"),
+                        "effort": raw.get("effort"),
+                        "repeat_offer_count": raw.get("repeat_offer_count"),
+                        "input_tokens": input_tokens,
                         "_hub_host": host,
                     }
                 )
@@ -2283,6 +2479,7 @@ class Collector:
             registry_names=registry_names,
             hubs_ok=self._hub_runs_ok,
             hubs_total=self._hub_runs_total,
+            intervals=concurrency_intervals,
         )
 
         snapshot = {

@@ -1095,6 +1095,53 @@
           el("tbody", {}, ...(rows.length ? rows : [el("tr", {}, el("td", { colspan: String(heads.length), class: "empty-cell" }, emptyText))])))));
     breakdown.appendChild(breakdownTable("By hub (worst inconclusive first)", ["", "Runs", "Inconclusive", "Concluded", "Failed", "Abandoned"], hubRows, "No hub run data yet"));
     breakdown.appendChild(breakdownTable("By relay (retained local runs)", ["", "Runs", "Verified artifact", "Inconclusive", "Fast-exit", "Median duration"], relayRows, "No local runs yet"));
+    const cul = (q.culprits && (q.culprits[state.window] || q.culprits.all)) || null;
+    if (cul) {
+      const culBlock = el("div", {},
+        el("h3", {}, "Possible culprits — non-concluded analysis (" + winLabel + ", " + cul.bad_runs + " non-concluded runs)"));
+      if ((cul.hints || []).length) {
+        culBlock.appendChild(el("ul", {}, ...cul.hints.map((h4) => el("li", {}, h4))));
+      } else {
+        culBlock.appendChild(el("p", { class: "meta-text" }, "No dominant pattern passes the alert thresholds in this window — see the breakdowns below."));
+      }
+      const culTable = (title, heads, rows, emptyText) => el("div", {},
+        el("h3", {}, title),
+        el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": title },
+          el("table", { class: "data-table" },
+            el("thead", {}, el("tr", {}, ...heads.map((h4, idx) => el("th", { scope: "col", class: idx === 0 ? "" : "num" }, h4)))),
+            el("tbody", {}, ...(rows.length ? rows : [el("tr", {}, el("td", { colspan: String(heads.length), class: "empty-cell" }, emptyText))])))));
+      const cohortRows = (rows) => (rows || []).map((e) => el("tr", {},
+        el("td", {}, e.key),
+        el("td", { class: "num mono" }, String(e.runs)),
+        el("td", { class: "num mono" }, e.concluded_rate + "%"),
+        el("td", { class: "num mono" }, String(e.inconclusive)),
+        el("td", { class: "num mono" }, String(e.failed)),
+        el("td", { class: "num mono" }, String(e.abandoned))));
+      const cohortHeads = ["Cohort", "Runs", "Concluded %", "Inconclusive", "Failed", "Abandoned"];
+      culBlock.appendChild(culTable("Failure reasons", ["Group", "Runs", "% of non-concluded"],
+        (cul.reasons || []).map((r) => el("tr", {},
+          el("td", { class: "mono" }, r.group),
+          el("td", { class: "num mono" }, String(r.count)),
+          el("td", { class: "num mono" }, r.pct_of_non_concluded + "%"))),
+        "No non-concluded runs"));
+      culBlock.appendChild(culTable("Top failure texts (hub-reported)", ["Reason", "Runs"],
+        (cul.top_reasons || []).map((r) => el("tr", {},
+          el("td", {}, r.text),
+          el("td", { class: "num mono" }, String(r.count)))),
+        "No failure texts"));
+      culBlock.appendChild(culTable("By effort cohort", cohortHeads, cohortRows(cul.by_effort), "No effort data"));
+      culBlock.appendChild(culTable("By duration bucket", cohortHeads, cohortRows(cul.by_duration), "No duration data"));
+      culBlock.appendChild(culTable("By repeat offers", cohortHeads, cohortRows(cul.by_repeat), "No repeat-offer data"));
+      culBlock.appendChild(culTable("By fleet concurrency at run start", cohortHeads, cohortRows(cul.by_concurrency), "No concurrency coverage"));
+      culBlock.appendChild(culTable("Token burn by outcome class", ["Class", "Runs with token data", "Median input tokens"],
+        Object.entries(cul.tokens_by_class || {}).map(([cls, v]) => el("tr", {},
+          el("td", {}, cls),
+          el("td", { class: "num mono" }, String(v.n)),
+          el("td", { class: "num mono" }, v.median_input_tokens != null ? formatCompact(Math.round(v.median_input_tokens)) : "—"))),
+        "No token data"));
+      culBlock.appendChild(culTable("Top repos by non-concluded runs", cohortHeads, cohortRows(cul.top_repos), "No repo data"));
+      breakdown.appendChild(culBlock);
+    }
     const covStart = q.coverage_start ? fmtBucket(q.coverage_start, true) : "—";
     noteEl.textContent = "Concluded = hub verdict/headless completion OR a verified GitHub artifact (matched PR, pr_opened event, or comment event). Inconclusive = hub idle exit (chrome_idle, exited without a conclusion) with no verified artifact. Relay-reported successes without a verified artifact are not counted as concluded. Fast-exit = under 120s. Comment verification uses the recent GitHub events feed (partial coverage: " + q.comment_events + " events). † window reaches before retained history (starts " + covStart + "). Coverage: " + q.hubs_ok + "/" + q.hubs_total + " hubs (" + q.hub_runs + " hub runs), " + q.local_runs + " local runs.";
   }

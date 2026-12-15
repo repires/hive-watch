@@ -605,6 +605,8 @@ class TestUsageIndexAndSnapshotShape(unittest.TestCase):
         self.assertEqual(set(snap["quality"]["windows"]), {"today", "24h", "7d", "30d", "60d", "all"})
         self.assertEqual(snap["quality"]["windows"]["all"]["runs"], 2)
         self.assertEqual(snap["quality"]["hub_runs"], 0)
+        self.assertEqual(set(snap["quality"]["culprits"]), {"today", "24h", "7d", "all"})
+        self.assertIn("hints", snap["quality"]["culprits"]["all"])
         self.assertNotIn("groups", snap["prs"])
         self.assertNotIn("successes", snap["tasks"])
         self.assertNotIn("failures", snap["tasks"])
@@ -1123,5 +1125,96 @@ class TestFetchHubRuns(unittest.TestCase):
         self.assertEqual(collector._hub_runs_total, 2)
 
 
+class TestCulprits(unittest.TestCase):
+    @staticmethod
+    def _t(hour: int = 12) -> dt.datetime:
+        return dt.datetime(2026, 12, 15, hour, tzinfo=dt.timezone.utc)
+
+    def _hub_run(self, tid: str, **kw):
+        base = {
+            "task_id": tid, "ts": "2026-12-15T10:00:00Z", "repo": "o/a", "number": 1,
+            "outcome": "completed", "duration_s": 600, "_hub_host": "h.example",
+        }
+        base.update(kw)
+        return base
+
+    def test_reason_taxonomy_and_dominant_hint(self) -> None:
+        hub = []
+        for i in range(6):
+            hub.append(self._hub_run(f"f{i}", outcome="failed", failure_kind="environment",
+                                     reason="no pane activity for 20+ minutes, confirmed over 2 checks",
+                                     duration_s=1500, effort="default", repeat_offer_count=0, input_tokens=0))
+        for i in range(3):
+            hub.append(self._hub_run(f"i{i}", completion_signal="chrome_idle", verdict="idle",
+                                     scenario="idle_complete", duration_s=3600, effort="high",
+                                     repeat_offer_count=9, input_tokens=2000000))
+        for i in range(3):
+            hub.append(self._hub_run(f"c{i}", completion_signal="verdict", verdict="no_work_needed",
+                                     scenario="verdict_complete", duration_s=600, effort="high",
+                                     repeat_offer_count=1, input_tokens=100000))
+        out = compute_quality([], hub, [], now=self._t())
+        cul = out["culprits"]["all"]
+        self.assertEqual(cul["bad_runs"], 9)
+        self.assertEqual(cul["reasons"][0]["group"], "no_pane_activity")
+        self.assertEqual(cul["reasons"][0]["pct_of_non_concluded"], 66.7)
+        self.assertEqual(cul["reasons"][1]["group"], "idle_no_conclusion")
+        self.assertTrue(any("no_pane_activity" in h for h in cul["hints"]))
+        self.assertTrue(any("burn" in h for h in cul["hints"]))
+        by_effort = {e["key"]: e for e in cul["by_effort"]}
+        self.assertEqual(by_effort["default"]["failed"], 6)
+        self.assertEqual(by_effort["high"]["concluded"], 3)
+        tokens = cul["tokens_by_class"]
+        self.assertEqual(tokens["inconclusive"]["median_input_tokens"], 2000000.0)
+        self.assertEqual(tokens["concluded"]["median_input_tokens"], 100000.0)
+        by_repeat = {e["key"]: e for e in cul["by_repeat"]}
+        self.assertEqual(by_repeat["repeat>=5"]["runs"], 3)
+        other_repeat = [e for e in cul["by_repeat"] if e["key"] != "repeat>=5"][0]
+        self.assertEqual(other_repeat["runs"], 9)
+
+    def test_effort_hint_with_large_cohorts(self) -> None:
+        hub = []
+        for i in range(25):
+            hub.append(self._hub_run(f"h{i}", completion_signal="verdict", verdict="no_work_needed",
+                                     scenario="verdict_complete", effort="high", duration_s=300))
+        for i in range(25):
+            hub.append(self._hub_run(f"d{i}", outcome="failed", failure_kind="environment",
+                                     reason="no pane activity for 20+ minutes", effort="default", duration_s=1500))
+        out = compute_quality([], hub, [], now=self._t())
+        hints = out["culprits"]["all"]["hints"]
+        self.assertTrue(any("Effort cohort split" in h for h in hints))
+        duration_keys = [e["key"] for e in out["culprits"]["all"]["by_duration"]]
+        self.assertIn("2-10m", duration_keys)
+        self.assertIn("10-30m", duration_keys)
+
+    def test_concurrency_buckets_from_intervals(self) -> None:
+        hub = [self._hub_run("c0", completion_signal="verdict", verdict="no_work_needed",
+                             scenario="verdict_complete", duration_s=600)]
+        many = [(self._t(8), self._t(20), "h.example")] * 12
+        out = compute_quality([], hub, [], now=self._t(), intervals=many)
+        conc = out["culprits"]["all"]["by_concurrency"]
+        self.assertEqual(len(conc), 1)
+        self.assertEqual(conc[0]["key"], "10-14")
+        out_none = compute_quality([], hub, [], now=self._t())
+        self.assertEqual(out_none["culprits"]["all"]["by_concurrency"][0]["key"], "no-coverage")
+
+    def test_hub_fetch_retains_culprit_fields(self) -> None:
+        import json as json_mod
+        from unittest.mock import MagicMock
+
+        payload = {"runs": [{
+            "task_id": "t1", "username": "repires", "repo": "o/a", "number": 1, "outcome": "failed",
+            "failure_kind": "environment", "reason": "no pane activity", "effort": "default",
+            "repeat_offer_count": 7, "duration_s": 1500, "ts": "2026-12-15T10:00:00Z",
+            "usage": {"executor": {"input_tokens": 12345, "output_tokens": 10}},
+        }]}
+        ctx = MagicMock()
+        ctx.__enter__.return_value.read.return_value = json_mod.dumps(payload).encode()
+        collector = Collector(Config(github_author="repires"))
+        with patch("app.collector.urllib.request.urlopen", return_value=ctx):
+            runs = collector._fetch_hub_runs(["https://school.example"])
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["effort"], "default")
+        self.assertEqual(runs[0]["repeat_offer_count"], 7)
+        self.assertEqual(runs[0]["input_tokens"], 12345)
 if __name__ == "__main__":
     unittest.main()
