@@ -1370,7 +1370,7 @@
       breakdown.appendChild(el("p", { class: "meta-text" }, "Hub API versions seen: " + (apiVersions.length ? apiVersions.join(", ") : "unknown") + " (served SHAs: " + (servedShas.length ? servedShas.slice(0, 6).join(", ") + (servedShas.length > 6 ? " +" + (servedShas.length - 6) + " more" : "") : "unknown") + "). Hubs without effective-models (older versions) show unavailable and are excluded from the floor-risk count; resolved_model/model_source fields are additive — older hubs ignore them."));
       const pinsByHub = {};
       mf2.hubs.forEach((r) => {
-        const e = pinsByHub[r.host] || (pinsByHub[r.host] = { host: r.host, name: r.name || r.host, accepted: r.accepted_top || [], allowModels: r.allow_models || [], policyStrict: !!r.policy_strict, policyAvailable: !!r.policy_available, rejectUnknown: !!r.reject_unknown_models, minEffort: r.min_reasoning_effort || null, pins: [] });
+        const e = pinsByHub[r.host] || (pinsByHub[r.host] = { host: r.host, excludedReason: r.hub_excluded_reason || null, name: r.name || r.host, accepted: r.accepted_top || [], allowModels: r.allow_models || [], policyStrict: !!r.policy_strict, policyAvailable: !!r.policy_available, rejectUnknown: !!r.reject_unknown_models, minEffort: r.min_reasoning_effort || null, pins: [] });
         e.pins.push(r);
       });
       const pinChip = (r) => {
@@ -1405,7 +1405,7 @@
       };
       const pinsRows = Object.values(pinsByHub).sort((a, b) => String(a.name).localeCompare(String(b.name))).map((h2) => el("tr", {},
         el("td", {}, h2.name),
-        el("td", {}, policyCell(h2), (h2.accepted || []).length ? el("div", { class: "meta-text", style: "font-size:11px" }, "ranked here: " + h2.accepted.join(", ")) : null),
+        el("td", {}, h2.excludedReason ? el("div", {}, el("span", { class: "pill pill-red", title: "On the exclusion list, but some relays still connect: the sync roll has not reached them yet (relays holding a task are skipped until idle)" }, "excluded — roll pending"), el("div", { class: "meta-text", style: "font-size:11px" }, h2.excludedReason + "; " + h2.pins.reduce((n, p) => n + (p.pin_active || []).length, 0) + " relay(s) still connected")) : null, policyCell(h2), (h2.accepted || []).length ? el("div", { class: "meta-text", style: "font-size:11px" }, "ranked here: " + h2.accepted.join(", ")) : null),
         el("td", {}, ...pinGroups(h2.pins))));
       for (const xh of (mf2.excluded_hubs || [])) {
         const chips = (xh.pins || []).map((p) => el("span", { class: "pill pill-muted", style: "text-decoration:line-through;opacity:.75", title: p.model + " — DISABLED on this hub (" + xh.reason + ")" }, String(p.model || "").replace(/^9router\//, "") + ` · 0/${p.pinned} relays`));

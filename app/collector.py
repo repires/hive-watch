@@ -3222,6 +3222,7 @@ class Collector:
                 "pin_disabled": pin["disabled"] if pin else [],
                 "pin_connected": pin["connected"] if pin else 0,
                 "pin_reason": ((hub_plan or {}).get("excluded") or {}).get(host) if pin and pin["state"] == "disabled" else None,
+                "hub_excluded_reason": ((hub_plan or {}).get("excluded") or {}).get(host),
                 "name": registry_names.get(host) or host,
                 "allow_models": list(pol.get("allow_models") or []) if pol else [],
                 "reject_unknown_models": bool(pol and pol.get("reject_unknown_models")),
