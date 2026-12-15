@@ -332,16 +332,6 @@
     const fmt = metric === "est_cost" ? (v) => `$${Number(v || 0).toFixed(2)}` : (v) => formatCompact(Math.round(v || 0));
     if (!buckets.length) {
       $("chart-headline").textContent = "";
-    const tiEl = $("token-intensity");
-    if (tiEl) {
-      const hrs = ts.hourly || [];
-      if (hrs.length >= 24) {
-        const recent = hrs.slice(-3).reduce((a, b) => a + (Number(b.tokens) || 0), 0) / 3;
-        const trailing = hrs.slice(-24, -3).reduce((a, b) => a + (Number(b.tokens) || 0), 0) / 21;
-        const ratio = trailing > 0 ? (recent / trailing).toFixed(2) : "—";
-        tiEl.textContent = "Token burn intensity: last 3h at " + ratio + "x trailing 21h rate (" + formatCompact(Math.round(recent)) + "/h vs " + formatCompact(Math.round(trailing)) + "/h tokens).";
-      }
-    }
       setPill($("chart-delta"), "no data", "muted");
       wrap.appendChild(el("p", { class: "empty-cell" }, "No usage time-series (9Router DB unavailable)"));
       return;
@@ -353,6 +343,16 @@
     const hourlyG = state.chartGran === "hourly";
     const fmtExact = metric === "est_cost" ? (v) => `$${Number(v || 0).toFixed(2)}` : (v) => Math.round(v || 0).toLocaleString("en-US");
     $("chart-headline").textContent = `${labelOf} total ${fmt(total)} · ${hourlyG ? "last 48h" : "last 60d"}`;
+    const tiEl = $("token-intensity");
+    if (tiEl) {
+      const hrs = ts.hourly || [];
+      if (hrs.length >= 24) {
+        const recent = hrs.slice(-3).reduce((a, b) => a + (Number(b.tokens) || 0), 0) / 3;
+        const trailing = hrs.slice(-24, -3).reduce((a, b) => a + (Number(b.tokens) || 0), 0) / 21;
+        const ratio = trailing > 0 ? (recent / trailing).toFixed(2) : "—";
+        tiEl.textContent = "Token burn intensity: last 3h at " + ratio + "x trailing 21h rate (" + formatCompact(Math.round(recent)) + "/h vs " + formatCompact(Math.round(trailing)) + "/h tokens).";
+      }
+    }
     if (prevSum > 0) {
       const pct = Math.round(((currSum - prevSum) / prevSum) * 100);
       const arrow = pct > 0 ? "▲" : pct < 0 ? "▼" : "●";
