@@ -86,6 +86,17 @@ class TestCollector(unittest.TestCase):
             ],
         )
 
+    @patch("app.collector.subprocess.run")
+    def test_discover_skips_benchmark_containers(self, docker_run) -> None:
+        # Offline benchmark containers run the contributor image but are not relays.
+        docker_run.return_value.stdout = "\n".join(
+            [
+                "ghcr.io/hivecommons/hive-contributor:edge\thive-omp-relay-1\trunning\tUp 10 minutes",
+                "ghcr.io/hivecommons/hive-contributor:edge\thivebench-hive-23950-9router_x-1\trunning\tUp 3 minutes",
+            ]
+        )
+        self.assertEqual(Collector(Config())._discover_docker_relays(), [("hive-omp-relay-1", "running")])
+
     def test_start_does_not_block_on_first_refresh(self) -> None:
         collector = Collector(Config())
 

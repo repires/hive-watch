@@ -61,6 +61,7 @@ class Config:
     bench_summary_path: str = "/bench/bench-summary.json"
     autoscale_state_path: str = "/autoscale/state.json"
     hub_plan_path: str = "/autoscale/hub-plan.json"
+    relay_exclude_name_prefixes: list[str] = field(default_factory=lambda: ["hivebench-"])
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -97,4 +98,5 @@ class Config:
             bench_summary_path=os.environ.get("BENCH_SUMMARY_PATH", "/bench/bench-summary.json").strip(),
             autoscale_state_path=os.environ.get("AUTOSCALE_STATE_PATH", "/autoscale/state.json").strip(),
             hub_plan_path=os.environ.get("HUB_PLAN_PATH", "/autoscale/hub-plan.json").strip(),
+            relay_exclude_name_prefixes=_env_list("RELAY_EXCLUDE_NAME_PREFIXES") if os.environ.get("RELAY_EXCLUDE_NAME_PREFIXES") is not None else ["hivebench-"],
         )

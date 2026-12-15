@@ -2229,6 +2229,8 @@ class Collector:
                 or image.startswith(prefix + ":")
                 or image.startswith(prefix + "@")
             )
+            if any(name.startswith(x) for x in self.config.relay_exclude_name_prefixes):
+                continue  # e.g. offline benchmark containers on the contributor image
             name_match = bool(managed) and name.startswith(managed)
             # Managed relays may run an image referenced by ID or digest
             # (e.g. a candidate build), which docker ps reports without
