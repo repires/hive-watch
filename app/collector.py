@@ -2383,6 +2383,19 @@ class Collector:
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
                 payload = json.load(resp)
+            api_version = None
+            served_sha = None
+            try:
+                sreq = urllib.request.Request(
+                    url.rstrip("/") + "/api/contribute/status",
+                    headers={"User-Agent": "hive-watch/1.0", "Accept": "application/json"},
+                )
+                with urllib.request.urlopen(sreq, timeout=10) as sresp:
+                    sdata = json.load(sresp)
+                api_version = sdata.get("api_version")
+                served_sha = str(sdata.get("served_sha") or "")[:10] or None
+            except Exception:
+                pass
             accepted_top = [
                 str(e.get("model") or "")
                 for e in (payload.get("ranked") or [])[:3]
@@ -2403,6 +2416,8 @@ class Collector:
                     "nothing_to_ship_rate": match.get("nothing_to_ship_rate") if match else None,
                     "setup_reliability": match.get("setup_reliability") if match else None,
                     "accepted_top": accepted_top,
+                    "api_version": api_version,
+                    "served_sha": served_sha,
                 }
                 rows.append(row)
             return rows
@@ -2411,11 +2426,30 @@ class Collector:
         ok = 0
         with ThreadPoolExecutor(max_workers=min(8, len(hub_urls))) as pool:
             futures = {pool.submit(fetch_one, u): u for u in hub_urls}
-            for fut in futures:
+            for fut, hub_url in futures.items():
                 try:
                     rows_all.extend(fut.result())
                     ok += 1
                 except Exception:
+                    host = hub_url.split("//", 1)[-1].split("/", 1)[0]
+                    for declared in declared_models:
+                        rows_all.append(
+                            {
+                                "host": host,
+                                "model": declared,
+                                "status": "unavailable",
+                                "rank": None,
+                                "score": None,
+                                "merged_prs": None,
+                                "runs": None,
+                                "verified_pr_run_rate": None,
+                                "nothing_to_ship_rate": None,
+                                "setup_reliability": None,
+                                "accepted_top": [],
+                                "api_version": None,
+                                "served_sha": None,
+                            }
+                        )
                     continue
         self._eff_rows = rows_all
         self._eff_ok = ok
@@ -2676,6 +2710,8 @@ class Collector:
             if len(working_subs) == 1:
                 sub_host = str(working_subs[0].get("hive") or "").split("//", 1)[-1].split("/", 1)[0]
                 hub_label = registry_names.get(sub_host) or sub_host
+            if hub_label and r.get("task"):
+                r["task"]["hub"] = hub_label
             concurrency_intervals.append((running_started, now_dt, hub_label))
         concurrency = compute_concurrency(
             concurrency_intervals,
@@ -2757,7 +2793,7 @@ class Collector:
                     if self._eff_ok
                     else "unavailable"
                 ),
-                "hub_auth": "error" if hub_auth["revoked"] else "ok" if hub_auth_checked else "unknown",
+                "hub_auth": "degraded" if hub_auth["revoked"] else "ok" if hub_auth_checked else "unknown",
             },
             "work_done": work_done,
             "concurrency": concurrency,

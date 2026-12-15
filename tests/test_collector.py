@@ -1322,11 +1322,12 @@ class TestEffectiveModels(unittest.TestCase):
             self.assertEqual(collector._eff_ok, 1)
             again = collector._fetch_effective_models(["https://school.example"], ["9router/hive-free"])
             self.assertEqual(again, rows)
-            self.assertEqual(urlopen.call_count, 1)
+            # Two calls per hub fetch: effective-models + status (version capture).
+            self.assertEqual(urlopen.call_count, 2)
             # Changed declared model invalidates the cache key.
             rows2 = collector._fetch_effective_models(["https://school.example"], ["anthropic/claude-opus-5.5"])
             self.assertEqual(rows2[0]["status"], "ranked")
-            self.assertEqual(urlopen.call_count, 2)
+            self.assertEqual(urlopen.call_count, 4)
 
 
 class TestTokenRejections(unittest.TestCase):

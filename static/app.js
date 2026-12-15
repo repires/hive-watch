@@ -940,7 +940,7 @@
         linkWrap.appendChild(el("span", { class: "pill pill-red" }, `${k}×${v}`));
       }
       if (revokedHosts.has(h.host)) {
-        linkWrap.appendChild(el("span", { class: "pill pill-red", title: "Registration token rejected by this hub (see relay logs)" }, "token rejected"));
+        linkWrap.appendChild(el("span", { class: "pill pill-amber", title: "Registration token rejected by this hub (known revoked pending model decision; see relay logs)" }, "token rejected"));
       }
       const qWrap = el("div", { style: "display:flex;gap:4px;flex-wrap:wrap" });
         for (const q of (h.queues || []).slice(0, 3)) {
@@ -977,7 +977,7 @@
     const revokedAuth = ((snap.hub_auth || {}).revoked) || [];
     if (revokedAuth.length) {
       const names = revokedAuth.slice(0, 3).map((r) => r.name || r.host).join(", ");
-      items.push({ tone: "red", text: "Registration token rejected by " + revokedAuth.length + " hub(s): " + names + (revokedAuth.length > 3 ? " +" + (revokedAuth.length - 3) + " more" : "") + " — relays cannot authenticate there (revoked?); re-register or contact the hub operator", action: () => setTab("fleet") });
+      items.push({ tone: "amber", text: "Registration token rejected by " + revokedAuth.length + " hub(s): " + names + (revokedAuth.length > 3 ? " +" + (revokedAuth.length - 3) + " more" : "") + " — known revoked pending model decision; relays degraded there (see Fleet)", action: () => setTab("fleet") });
     }
     if (!nr.healthy) {
       items.push({ tone: "red", text: `9Router gateway unreachable (${nr.status || "unknown"})`, action: () => setTab("models") });
@@ -1003,8 +1003,15 @@
     }
     const mf = snap.model_floor || null;
     if (mf && (mf.hubs || []).length) {
-      const rankedHosts = new Set(mf.hubs.filter((r) => r.status === "ranked").map((r) => r.host));
-      const badHosts = [...new Set(mf.hubs.filter((r) => !rankedHosts.has(r.host)).map((r) => r.host))];
+      const hostStatus = {};
+      mf.hubs.forEach((r) => {
+        const s = hostStatus[r.host] || (hostStatus[r.host] = new Set());
+        s.add(r.status);
+      });
+      const badHosts = Object.keys(hostStatus).filter((host) => {
+        const s = hostStatus[host];
+        return !s.has("ranked") && !s.has("unavailable");
+      });
       if (badHosts.length) {
         items.push({ tone: "amber", text: "Model floor risk: no declared model is ranked/accepted on " + badHosts.length + " of " + mf.hubs_total + " hubs — relays may fail to start there when the floor lands (see Effectiveness tab, Model floor watch)", action: () => setTab("effectiveness") });
       }
@@ -1190,7 +1197,7 @@
     if (mf2 && (mf2.hubs || []).length) {
       const byModel = {};
       mf2.hubs.forEach((r) => {
-        const e = byModel[r.model] || (byModel[r.model] = { model: r.model, ranked: 0, insufficient: 0, absent: 0, accepted: "" });
+        const e = byModel[r.model] || (byModel[r.model] = { model: r.model, ranked: 0, insufficient: 0, absent: 0, unavailable: 0, accepted: "" });
         e[r.status] = (e[r.status] || 0) + 1;
         if (!e.accepted && (r.accepted_top || []).length) e.accepted = r.accepted_top.join(", ");
       });
@@ -1199,14 +1206,18 @@
         el("td", { class: "num mono" }, String(e.ranked)),
         el("td", { class: "num mono" }, String(e.insufficient)),
         el("td", { class: "num mono" }, String(e.absent)),
+        el("td", { class: "num mono" }, String(e.unavailable || 0)),
         el("td", {}, e.accepted || "—")));
-      const mfHeads = ["Declared model", "Ranked hubs", "Insufficient", "Absent", "Accepted examples"];
+      const mfHeads = ["Declared model", "Ranked hubs", "Insufficient", "Absent", "Unavailable", "Accepted examples"];
       breakdown.appendChild(el("div", {},
         el("h3", {}, "Model floor watch — declared model vs hub ranked list (hubs " + mf2.hubs_ok + "/" + mf2.hubs_total + ")"),
         el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Model floor watch" },
           el("table", { class: "data-table" },
             el("thead", {}, el("tr", {}, ...mfHeads.map((h4, idx) => el("th", { scope: "col", class: idx === 0 ? "" : "num" }, h4)))),
             el("tbody", {}, ...mfRows)))));
+      const apiVersions = [...new Set(mf2.hubs.map((r) => r.api_version).filter(Boolean))];
+      const servedShas = [...new Set(mf2.hubs.map((r) => r.served_sha).filter(Boolean))];
+      breakdown.appendChild(el("p", { class: "meta-text" }, "Hub API versions seen: " + (apiVersions.length ? apiVersions.join(", ") : "unknown") + " (served SHAs: " + (servedShas.length ? servedShas.slice(0, 6).join(", ") + (servedShas.length > 6 ? " +" + (servedShas.length - 6) + " more" : "") : "unknown") + "). Hubs without effective-models (older versions) show unavailable and are excluded from the floor-risk count; resolved_model/model_source fields are additive — older hubs ignore them."));
     }
     const covStart = q.coverage_start ? fmtBucket(q.coverage_start, true) : "—";
     noteEl.textContent = "Deterministic measures only — hub terminal records, GitHub artifacts, and gateway logs; no AI evaluates agent output. Concluded = hub verdict/headless completion OR a verified GitHub artifact (matched PR, pr_opened event, or comment event). Inconclusive = hub idle exit (chrome_idle, exited without a conclusion) with no verified artifact. Relay-reported successes without a verified artifact are not counted as concluded. Fast-exit = under 120s. Comment verification uses the recent GitHub events feed (partial coverage: " + q.comment_events + " events). † window reaches before retained history (starts " + covStart + "). Coverage: " + q.hubs_ok + "/" + q.hubs_total + " hubs (" + q.hub_runs + " hub runs), " + q.local_runs + " local runs.";
@@ -1238,6 +1249,7 @@
       box.appendChild(el("div", { class: "simple-item" },
         el("span", { class: "pill pill-green" }, "working"),
         refNode,
+        t.hub ? el("span", { class: "pill pill-sky", title: "Hive hub" }, t.hub) : null,
         t.primary_model ? formatModelBadge(t.primary_model, t.models, t.model_attribution, t.model_scope) : null,
         el("button", { type: "button", class: "relay-name-btn mono", "data-fkey": `current-relay:${r.name}`, "aria-label": `Relay details for ${r.name}`, onclick: (e) => { e.stopPropagation(); openRelayDialog(r, `current-relay:${r.name}`); } }, r.name),
         el("span", { class: "meta-text mono", title: "Hives connected" }, `${r.hives_ready}/${r.hives_total} hives`),
@@ -1254,7 +1266,7 @@
       if (r.state === "working" && r.task && r.task.started_at) {
         const ts = Date.parse(r.task.started_at);
         if (!Number.isNaN(ts)) {
-          events.push({ ts, icon: "▷", verb: "grabbed", ref: `${r.task.repo || "task"}${r.task.issue ? `#${r.task.issue}` : ""}`, url: r.task.url, relay: r.name, primary: r.task.primary_model, models: r.task.models, attribution: r.task.model_attribution, scope: r.task.model_scope });
+          events.push({ ts, icon: "▷", verb: "grabbed", ref: `${r.task.repo || "task"}${r.task.issue ? `#${r.task.issue}` : ""}`, url: r.task.url, relay: r.name, primary: r.task.primary_model, models: r.task.models, attribution: r.task.model_attribution, scope: r.task.model_scope, hub: r.task.hub || null });
         }
       }
     }
@@ -1264,12 +1276,12 @@
       if (Number.isNaN(end)) continue;
       const durMs = (t.duration_sec || 0) * 1000;
       if (durMs > 0) {
-        events.push({ ts: end - durMs, icon: "▷", verb: "grabbed", ref: t.ref, url: t.url, relay: t.relay, primary: t.primary_model, models: null, attribution: t.model_attribution, scope: t.model_scope });
+        events.push({ ts: end - durMs, icon: "▷", verb: "grabbed", ref: t.ref, url: t.url, relay: t.relay, primary: t.primary_model, models: null, attribution: t.model_attribution, scope: t.model_scope, hub: t.hub || null });
       }
       const isComment = t.kind === "comment";
       const icon = isComment ? "✎" : t.outcome === "success" && t.kind !== "fix-pr" ? "✓" : t.outcome === "cancelled" ? "○" : "⚡";
       const verb = isComment ? "commented on" : t.outcome === "cancelled" ? "cancelled" : t.kind === "fix-pr" ? "finished fix attempt" : t.outcome === "success" ? "completed" : "failed";
-      events.push({ ts: end, icon, verb, ref: t.ref, url: t.url, relay: t.relay, primary: t.primary_model, models: t.models, attribution: t.model_attribution, scope: t.model_scope, subagents: t.subagents });
+        events.push({ ts: end, icon, verb, ref: t.ref, url: t.url, relay: t.relay, primary: t.primary_model, models: t.models, attribution: t.model_attribution, scope: t.model_scope, hub: t.hub || null, subagents: t.subagents });
     }
     events.sort((a, b) => b.ts - a.ts);
     $("activity-count-badge").textContent = String(events.length);
@@ -1285,6 +1297,7 @@
         el("span", { class: "activity-icon", "aria-hidden": "true" }, ev.icon),
         el("span", {}, `${ev.relay || ""} ${ev.verb}`),
         refNode,
+        ev.hub ? el("span", { class: "pill pill-sky", title: "Hive hub" }, ev.hub) : null,
         ev.primary ? formatModelBadge(ev.primary, ev.models?.length ? ev.models : [{ id: ev.primary, calls: 0 }], ev.attribution, ev.scope) : null,
         ev.subagents ? subagentPill(ev.subagents) : null,
         el("span", { class: "meta-text" }, formatAgo(new Date(ev.ts).toISOString()))));
