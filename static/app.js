@@ -982,10 +982,10 @@
     }
     const mf = snap.model_floor || null;
     if (mf && (mf.hubs || []).length) {
-      const badFloor = mf.hubs.filter((r) => r.status !== "ranked");
-      if (badFloor.length) {
-        const modelName = (mf.models && mf.models[0]) || "declared model";
-        items.push({ tone: "amber", text: "Model floor risk: " + modelName + " is not ranked/accepted on " + badFloor.length + " of " + mf.hubs_total + " hubs — relays may fail to start when the floor lands (see Effectiveness tab, Model floor watch)", action: () => setTab("effectiveness") });
+      const rankedHosts = new Set(mf.hubs.filter((r) => r.status === "ranked").map((r) => r.host));
+      const badHosts = [...new Set(mf.hubs.filter((r) => !rankedHosts.has(r.host)).map((r) => r.host))];
+      if (badHosts.length) {
+        items.push({ tone: "amber", text: "Model floor risk: no declared model is ranked/accepted on " + badHosts.length + " of " + mf.hubs_total + " hubs — relays may fail to start there when the floor lands (see Effectiveness tab, Model floor watch)", action: () => setTab("effectiveness") });
       }
     }
     const gen = Date.parse(snap.generated_at || "");
@@ -1142,27 +1142,35 @@
       culBlock.appendChild(culTable("By repeat offers", cohortHeads, cohortRows(cul.by_repeat), "No repeat-offer data"));
       culBlock.appendChild(culTable("By fleet concurrency at run start", cohortHeads, cohortRows(cul.by_concurrency), "No concurrency coverage"));
       culBlock.appendChild(culTable("Token burn by outcome class", ["Class", "Runs with token data", "Median input tokens"],
-        Object.entries(cul.tokens_by_class || {}).map(([cls, v]) => el("tr", {},
-          el("td", {}, cls),
-          el("td", { class: "num mono" }, String(v.n)),
-          el("td", { class: "num mono" }, v.median_input_tokens != null ? formatCompact(Math.round(v.median_input_tokens)) : "—"))),
+        [
+          ...Object.entries(cul.tokens_by_class || {}).map(([cls, v]) => el("tr", {},
+            el("td", {}, cls),
+            el("td", { class: "num mono" }, String(v.n)),
+            el("td", { class: "num mono" }, v.median_input_tokens != null ? formatCompact(Math.round(v.median_input_tokens)) : "—"))),
+          ...(cul.tokens_per_verified_pr != null ? [el("tr", {},
+            el("td", {}, "per verified PR (all runs tokens / verified PRs)"),
+            el("td", { class: "num mono" }, String(cul.verified_pr_count != null ? cul.verified_pr_count : "—")),
+            el("td", { class: "num mono" }, formatCompact(Math.round(cul.tokens_per_verified_pr)) + " avg"))] : []),
+        ],
         "No token data"));
       culBlock.appendChild(culTable("Top repos by non-concluded runs", cohortHeads, cohortRows(cul.top_repos), "No repo data"));
       breakdown.appendChild(culBlock);
     }
     const mf2 = snap.model_floor || null;
     if (mf2 && (mf2.hubs || []).length) {
-      const mfRows = mf2.hubs.map((r) => el("tr", {},
-        el("td", {}, r.name || r.host || "—"),
-        el("td", { class: "mono" }, r.model || "—"),
-        el("td", {}, r.status),
-        el("td", { class: "num mono" }, r.rank != null ? String(r.rank) : "—"),
-        el("td", { class: "num mono" }, r.score != null ? Number(r.score).toFixed(3) : "—"),
-        el("td", { class: "num mono" }, r.verified_pr_run_rate != null ? Math.round(r.verified_pr_run_rate * 1000) / 10 + "%" : "—"),
-        el("td", { class: "num mono" }, r.merged_prs != null ? String(r.merged_prs) : "—"),
-        el("td", { class: "num mono" }, r.runs != null ? String(r.runs) : "—"),
-        el("td", {}, (r.accepted_top || []).join(", ") || "—")));
-      const mfHeads = ["Hub", "Declared model", "Status", "Rank", "Score", "Verified PR %", "Merged PRs", "Runs", "Top accepted here"];
+      const byModel = {};
+      mf2.hubs.forEach((r) => {
+        const e = byModel[r.model] || (byModel[r.model] = { model: r.model, ranked: 0, insufficient: 0, absent: 0, accepted: "" });
+        e[r.status] = (e[r.status] || 0) + 1;
+        if (!e.accepted && (r.accepted_top || []).length) e.accepted = r.accepted_top.join(", ");
+      });
+      const mfRows = Object.values(byModel).map((e) => el("tr", {},
+        el("td", { class: "mono" }, e.model),
+        el("td", { class: "num mono" }, String(e.ranked)),
+        el("td", { class: "num mono" }, String(e.insufficient)),
+        el("td", { class: "num mono" }, String(e.absent)),
+        el("td", {}, e.accepted || "—")));
+      const mfHeads = ["Declared model", "Ranked hubs", "Insufficient", "Absent", "Accepted examples"];
       breakdown.appendChild(el("div", {},
         el("h3", {}, "Model floor watch — declared model vs hub ranked list (hubs " + mf2.hubs_ok + "/" + mf2.hubs_total + ")"),
         el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Model floor watch" },

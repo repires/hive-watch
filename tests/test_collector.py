@@ -198,6 +198,35 @@ class TestCollector(unittest.TestCase):
         stopped = normalize_relay({"session": "hive-omp-relay-99", "ok": False, "reason": "exited"})
         self.assertEqual(stopped["state"], "error")
         self.assertEqual(stopped["state_label"], "exited")
+        self.assertEqual(working["model_rotation"], [])
+
+    def test_normalize_relay_rotation(self) -> None:
+        relay = normalize_relay(
+            {
+                "session": "hive-omp-relay-5",
+                "runtime": "Docker",
+                "ok": True,
+                "env": {
+                    "AGENT_BACKEND": "omp",
+                    "AGENT_MODEL_ROTATION": "9router/nvidia/nemotron-3-ultra-550b-a55b, 9router/openrouter/meta/muse-ember-1.1:free",
+                },
+                "subagents": 0,
+                "has_tmux": True,
+                "status": {
+                    "subscriptions": [],
+                    "current_task": None,
+                    "queue_state": "queue-empty",
+                    "started_at": "2026-12-14T01:00:00.000Z",
+                    "idle_reason": None,
+                },
+            }
+        )
+        self.assertEqual(relay["model"], "rotation (2 models)")
+        self.assertEqual(relay["provider"], "9Router")
+        self.assertEqual(
+            relay["model_rotation"],
+            ["9router/nvidia/nemotron-3-ultra-550b-a55b", "9router/openrouter/meta/muse-ember-1.1:free"],
+        )
 
     def test_aggregate_hives(self) -> None:
         relays = [
@@ -1220,6 +1249,21 @@ class TestCulprits(unittest.TestCase):
         self.assertEqual(runs[0]["effort"], "default")
         self.assertEqual(runs[0]["repeat_offer_count"], 7)
         self.assertEqual(runs[0]["input_tokens"], 12345)
+    def test_tokens_per_verified_pr(self) -> None:
+        hub = []
+        for i in range(2):
+            hub.append(self._hub_run(f"p{i}", completion_signal="verdict", verdict="no_work_needed",
+                                     scenario="verdict_complete", pr_url="https://github.com/o/a/pull/9",
+                                     input_tokens=100000))
+        for i in range(2):
+            hub.append(self._hub_run(f"x{i}", completion_signal="chrome_idle", verdict="idle",
+                                     scenario="idle_complete", input_tokens=300000))
+        out = compute_quality([], hub, [], now=self._t())
+        cul = out["culprits"]["all"]
+        self.assertEqual(cul["verified_pr_count"], 2)
+        self.assertEqual(cul["tokens_per_verified_pr"], 400000)
+
+
 class TestEffectiveModels(unittest.TestCase):
     def _payload(self):
         return {

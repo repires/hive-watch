@@ -41,7 +41,7 @@ try:
         env = {}
         for entry in (proc / "environ").read_bytes().split(b"\0"):
             k, _, v = entry.partition(b"=")
-            if k in (b"AGENT_BACKEND", b"AGENT_MODEL", b"HIVE_SESSION"):
+            if k in (b"AGENT_BACKEND", b"AGENT_MODEL", b"AGENT_MODEL_ROTATION", b"HIVE_SESSION"):
                 env[k.decode()] = v.decode(errors="replace")
         backend = env.get("AGENT_BACKEND") or ""
         subagents = 0
@@ -327,10 +327,19 @@ def normalize_relay(raw: dict[str, Any]) -> dict[str, Any]:
         backend = "OMP"
     elif backend.lower() == "opencode":
         backend = "OpenCode"
+    model_rotation = [
+        entry.strip()
+        for entry in str(env.get("AGENT_MODEL_ROTATION") or "").split(",")
+        if entry.strip()
+    ]
     model = env.get("AGENT_MODEL") or ""
-    provider = model.partition("/")[0]
-    if provider.lower() == "9router":
+    if not model and model_rotation:
+        model = f"rotation ({len(model_rotation)} models)"
         provider = "9Router"
+    else:
+        provider = model.partition("/")[0]
+        if provider.lower() == "9router":
+            provider = "9Router"
 
     subs = status.get("subscriptions") or []
     ready = sum(1 for s in subs if s.get("readiness") == "connected")
@@ -379,6 +388,7 @@ def normalize_relay(raw: dict[str, Any]) -> dict[str, Any]:
         "subagents": int(raw.get("subagents") or 0),
         "has_tmux": bool(raw.get("has_tmux")),
         "subscriptions": subs,
+        "model_rotation": model_rotation,
         "started_at": status.get("started_at"),
         "idle_reason": status.get("idle_reason"),
     }
@@ -1583,6 +1593,10 @@ def compute_quality(
             vals = [float(r["input_tokens"]) for r in rows if r.get("input_tokens") is not None and _row_class(r) == cls]
             tokens_by_class[cls] = {"n": len(vals), "median_input_tokens": _median(vals)}
 
+        total_tokens = sum(float(r["input_tokens"]) for r in rows if r.get("input_tokens") is not None)
+        verified_pr_n = sum(1 for r in rows if r["artifact"] == "pr")
+        tokens_per_verified_pr = round(total_tokens / verified_pr_n) if verified_pr_n else None
+
         repo_cohort = _cohort(rows, lambda r: r.get("repo") or "unknown")
         top_repos = sorted(repo_cohort, key=lambda e: (-(e["runs"] - e["concluded"]), -e["runs"]))[:8]
 
@@ -1641,6 +1655,8 @@ def compute_quality(
             "by_repeat": by_repeat,
             "by_concurrency": by_concurrency,
             "tokens_by_class": tokens_by_class,
+            "tokens_per_verified_pr": tokens_per_verified_pr,
+            "verified_pr_count": verified_pr_n,
             "top_repos": top_repos,
             "hints": hints,
         }
@@ -2361,7 +2377,12 @@ class Collector:
             }
         )
         hub_runs = self._fetch_hub_runs(hub_urls)
-        declared_models = sorted({str(r.get("model") or "") for r in relays if r.get("model")})
+        declared_models = sorted(
+            {
+                *(str(r.get("model") or "") for r in relays if r.get("model") and not str(r.get("model")).startswith("rotation (")),
+                *(m for r in relays for m in (r.get("model_rotation") or [])),
+            }
+        )
         eff_rows = self._fetch_effective_models(hub_urls, declared_models)
         hives = aggregate_hives(relays, registry_names)
         with self._lock:
