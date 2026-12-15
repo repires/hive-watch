@@ -323,6 +323,8 @@
   function renderUsageChart(snap) {
     const wrap = $("usage-chart");
     wrap.replaceChildren();
+    const tiEl0 = $("token-intensity");
+    if (tiEl0) tiEl0.textContent = "";
     const ts = (snap.ninerouter || {}).timeseries || {};
     const buckets = state.chartGran === "hourly" ? (ts.hourly || []) : (ts.daily || []);
     const metric = state.chartMetric;
@@ -330,6 +332,16 @@
     const fmt = metric === "est_cost" ? (v) => `$${Number(v || 0).toFixed(2)}` : (v) => formatCompact(Math.round(v || 0));
     if (!buckets.length) {
       $("chart-headline").textContent = "";
+    const tiEl = $("token-intensity");
+    if (tiEl) {
+      const hrs = ts.hourly || [];
+      if (hrs.length >= 24) {
+        const recent = hrs.slice(-3).reduce((a, b) => a + (Number(b.tokens) || 0), 0) / 3;
+        const trailing = hrs.slice(-24, -3).reduce((a, b) => a + (Number(b.tokens) || 0), 0) / 21;
+        const ratio = trailing > 0 ? (recent / trailing).toFixed(2) : "—";
+        tiEl.textContent = "Token burn intensity: last 3h at " + ratio + "x trailing 21h rate (" + formatCompact(Math.round(recent)) + "/h vs " + formatCompact(Math.round(trailing)) + "/h tokens).";
+      }
+    }
       setPill($("chart-delta"), "no data", "muted");
       wrap.appendChild(el("p", { class: "empty-cell" }, "No usage time-series (9Router DB unavailable)"));
       return;
@@ -1088,13 +1100,22 @@
       el("td", { class: "num mono" }, String(h2.concluded)),
       el("td", { class: "num mono" }, String(h2.failed)),
       el("td", { class: "num mono" }, String(h2.abandoned))));
+    const busySpark = (busy) => {
+      const vals = Array.isArray(busy) ? busy : [];
+      if (!vals.length) return "—";
+      const pts = vals.map((v, i) => (i * 3).toFixed(1) + "," + (16 - Math.min(1, Number(v) || 0) * 14).toFixed(1)).join(" ");
+      const svg = svgEl("svg", { viewBox: "0 0 72 18", width: "72", height: "18", "aria-hidden": "true" });
+      svg.appendChild(svgEl("polyline", { points: pts, fill: "none", style: "stroke:var(--sky)", "stroke-width": 1.5 }));
+      return svg;
+    };
     const relayRows = (q.relays || []).map((r) => el("tr", {},
       el("td", { class: "mono" }, r.name),
       el("td", { class: "num mono" }, String(r.runs)),
       el("td", { class: "num mono" }, String(r.verified_artifact)),
       el("td", { class: "num mono" }, String(r.inconclusive)),
       el("td", { class: "num mono" }, String(r.fast_exit)),
-      el("td", { class: "num mono" }, r.median_duration_sec != null ? formatDuration(Math.round(r.median_duration_sec)) : "—")));
+      el("td", { class: "num mono" }, r.median_duration_sec != null ? formatDuration(Math.round(r.median_duration_sec)) : "—"),
+      el("td", {}, busySpark(r.busy_24h))));
     const breakdownTable = (title, heads, rows, emptyText) => el("div", {},
       el("h3", {}, title),
       el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": title },
@@ -1102,7 +1123,7 @@
           el("thead", {}, el("tr", {}, ...heads.map((h3) => el("th", { scope: "col", class: h3 === "" ? "" : "num" }, h3)))),
           el("tbody", {}, ...(rows.length ? rows : [el("tr", {}, el("td", { colspan: String(heads.length), class: "empty-cell" }, emptyText))])))));
     breakdown.appendChild(breakdownTable("By hub (worst inconclusive first)", ["", "Runs", "Inconclusive", "Concluded", "Failed", "Abandoned"], hubRows, "No hub run data yet"));
-    breakdown.appendChild(breakdownTable("By relay (retained local runs)", ["", "Runs", "Verified artifact", "Inconclusive", "Fast-exit", "Median duration"], relayRows, "No local runs yet"));
+    breakdown.appendChild(breakdownTable("By relay (retained local runs)", ["", "Runs", "Verified artifact", "Inconclusive", "Fast-exit", "Median duration", "Busy 24h"], relayRows, "No local runs yet"));
     const cul = (q.culprits && (q.culprits[state.window] || q.culprits.all)) || null;
     if (cul) {
       const culBlock = el("div", {},
@@ -1179,7 +1200,7 @@
             el("tbody", {}, ...mfRows)))));
     }
     const covStart = q.coverage_start ? fmtBucket(q.coverage_start, true) : "—";
-    noteEl.textContent = "Concluded = hub verdict/headless completion OR a verified GitHub artifact (matched PR, pr_opened event, or comment event). Inconclusive = hub idle exit (chrome_idle, exited without a conclusion) with no verified artifact. Relay-reported successes without a verified artifact are not counted as concluded. Fast-exit = under 120s. Comment verification uses the recent GitHub events feed (partial coverage: " + q.comment_events + " events). † window reaches before retained history (starts " + covStart + "). Coverage: " + q.hubs_ok + "/" + q.hubs_total + " hubs (" + q.hub_runs + " hub runs), " + q.local_runs + " local runs.";
+    noteEl.textContent = "Deterministic measures only — hub terminal records, GitHub artifacts, and gateway logs; no AI evaluates agent output. Concluded = hub verdict/headless completion OR a verified GitHub artifact (matched PR, pr_opened event, or comment event). Inconclusive = hub idle exit (chrome_idle, exited without a conclusion) with no verified artifact. Relay-reported successes without a verified artifact are not counted as concluded. Fast-exit = under 120s. Comment verification uses the recent GitHub events feed (partial coverage: " + q.comment_events + " events). † window reaches before retained history (starts " + covStart + "). Coverage: " + q.hubs_ok + "/" + q.hubs_total + " hubs (" + q.hub_runs + " hub runs), " + q.local_runs + " local runs.";
   }
 
   function renderCurrentWorking(snap) {

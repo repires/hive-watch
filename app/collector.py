@@ -1461,8 +1461,9 @@ def compute_quality(
             continue
         entry = relay_rows.setdefault(
             row["relay"],
-            {"name": row["relay"], "runs": 0, "verified_artifact": 0, "inconclusive": 0, "fast_exit": 0, "durations": []},
+            {"name": row["relay"], "runs": 0, "verified_artifact": 0, "inconclusive": 0, "fast_exit": 0, "durations": [], "rows": []},
         )
+        entry["rows"].append(row)
         entry["runs"] += 1
         if row["artifact"] is not None:
             entry["verified_artifact"] += 1
@@ -1472,17 +1473,34 @@ def compute_quality(
             entry["fast_exit"] += 1
         if row["duration_s"] is not None:
             entry["durations"].append(row["duration_s"])
-    relays_out = [
-        {
-            "name": e["name"],
-            "runs": e["runs"],
-            "verified_artifact": e["verified_artifact"],
-            "inconclusive": e["inconclusive"],
-            "fast_exit": e["fast_exit"],
-            "median_duration_sec": _median(e["durations"]),
-        }
-        for e in relay_rows.values()
-    ]
+    relays_out = []
+    for e in relay_rows.values():
+        busy_24h: list[float] = []
+        for hour_idx in range(24):
+            bucket_start = now - dt.timedelta(hours=24 - hour_idx)
+            bucket_end = bucket_start + dt.timedelta(hours=1)
+            busy_minutes = 0.0
+            for r in e["rows"]:
+                seg_start = r.get("start")
+                seg_end = r.get("ts")
+                if seg_start is None or seg_end is None:
+                    continue
+                lo = max(seg_start, bucket_start)
+                hi = min(seg_end, bucket_end)
+                if hi > lo:
+                    busy_minutes += (hi - lo).total_seconds() / 60
+            busy_24h.append(round(min(busy_minutes, 60) / 60, 2))
+        relays_out.append(
+            {
+                "name": e["name"],
+                "runs": e["runs"],
+                "verified_artifact": e["verified_artifact"],
+                "inconclusive": e["inconclusive"],
+                "fast_exit": e["fast_exit"],
+                "median_duration_sec": _median(e["durations"]),
+                "busy_24h": busy_24h,
+            }
+        )
     relays_out.sort(key=lambda e: (-e["inconclusive"], -e["runs"], e["name"]))
 
     interval_pairs: list[tuple[dt.datetime, dt.datetime]] = []

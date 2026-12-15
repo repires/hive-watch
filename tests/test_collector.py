@@ -1077,6 +1077,10 @@ class TestComputeQuality(unittest.TestCase):
         self.assertEqual(out["hubs"][0]["inconclusive"], 1)
         self.assertEqual(out["relays"][0]["name"], "r1")
         self.assertEqual(out["relays"][0]["fast_exit"], 1)
+        busy = out["relays"][0]["busy_24h"]
+        self.assertEqual(len(busy), 24)
+        self.assertEqual(busy[21], 1.0)
+        self.assertGreater(sum(busy), 0.99)
 
     def test_idle_without_artifact_is_inconclusive(self) -> None:
         local, hub, comments = self._inputs(with_comment=False)
