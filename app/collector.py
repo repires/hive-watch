@@ -20,6 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
+from . import model_ranking as mrank
+
+TESTBED_GATE_CONTEXT = "testbed/quality-gate"
 
 HIVE_FOOTER_RE = re.compile(r"(?:--|—)\s*hive:\s*backend=(?:opencode|omp)(?:\s|$)")
 
@@ -1460,8 +1463,15 @@ def compute_pr_kpi(
     now: dt.datetime,
     registry_names: dict[str, str] | None = None,
     capped_since: dict[str, str] | None = None,
+    gate_status: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Verified PRs per distinct issue attempted, per model and per hub (hub records only).
+
+    ``gate_status`` (testbed only) maps a PR URL to its testbed quality-gate
+    commit status (success/failure/error/pending). When given, rows also carry
+    ``ci_green_issues`` / ``ci_green_rate``: issues with a verified PR that
+    also passed the gate. A hub "verified" PR only proves the PR exists and is
+    ours; the gate is the quality check.
 
     Restart abandonments (outcome abandoned, disconnect cause, inside a
     roll window around a relay container start) are excluded from every
@@ -1477,6 +1487,11 @@ def compute_pr_kpi(
     def is_verified(r: dict[str, Any]) -> bool:
         return str(r.get("pr_verified")).lower() == "true"
 
+    def gate_of(r: dict[str, Any]) -> str | None:
+        if gate_status is None or not is_verified(r):
+            return None
+        return gate_status.get(str(r.get("pr_url") or "")) or "unknown"
+
     def is_churn(r: dict[str, Any], ts: dt.datetime) -> bool:
         if str(r.get("outcome") or "") != "abandoned":
             return False
@@ -1488,13 +1503,18 @@ def compute_pr_kpi(
         groups: dict[str, dict[str, Any]] = {}
         for r in rows:
             key = keyfn(r)
-            g = groups.setdefault(key, {"issues_set": set(), "verified_set": set(), "runs": 0, "verified_prs": 0})
+            g = groups.setdefault(key, {"issues_set": set(), "verified_set": set(), "green_set": set(), "runs": 0, "verified_prs": 0, "gate": Counter()})
             g["runs"] += 1
             issue = (str(r.get("repo") or ""), r.get("number"))
             g["issues_set"].add(issue)
             if is_verified(r):
                 g["verified_prs"] += 1
                 g["verified_set"].add(issue)
+                gs = gate_of(r)
+                if gs:
+                    g["gate"][gs] += 1
+                    if gs == "success":
+                        g["green_set"].add(issue)
         out = []
         for key in sorted(groups, key=lambda k: (-groups[k]["runs"], str(k))):
             g = groups[key]
@@ -1503,7 +1523,17 @@ def compute_pr_kpi(
             verified_issues = len(g["verified_set"])  # rate = issues with >=1 verified PR / issues (never over 100%)
             rate = None if insufficient or issues == 0 else round(verified_issues * 100.0 / issues, 1)
             ci = wilson_ci(verified_issues, issues)
-            out.append({"key": key, "runs": g["runs"], "issues": issues, "verified_prs": g["verified_prs"], "verified_issues": verified_issues, "rate": rate, "insufficient": insufficient, "ci95": list(ci) if ci else None})
+            row = {"key": key, "runs": g["runs"], "issues": issues, "verified_prs": g["verified_prs"], "verified_issues": verified_issues, "rate": rate, "insufficient": insufficient, "ci95": list(ci) if ci else None}
+            if gate_status is not None:
+                green = len(g["green_set"])
+                gci = wilson_ci(green, issues)
+                row.update({
+                    "ci_green_issues": green,
+                    "ci_green_rate": None if insufficient or issues == 0 else round(green * 100.0 / issues, 1),
+                    "ci_green_ci95": list(gci) if gci else None,
+                    "gate": dict(g["gate"]),
+                })
+            out.append(row)
         return out
 
     def window(cutoff: dt.datetime) -> dict[str, Any]:
@@ -1518,7 +1548,11 @@ def compute_pr_kpi(
             issues = {(str(r.get("repo") or ""), r.get("number")) for r in rows}
             verified = sum(1 for r in rows if is_verified(r))
             verified_issues = len({(str(r.get("repo") or ""), r.get("number")) for r in rows if is_verified(r)})
-            return {"runs": len(rows), "issues": len(issues), "verified_prs": verified, "verified_issues": verified_issues}
+            out = {"runs": len(rows), "issues": len(issues), "verified_prs": verified, "verified_issues": verified_issues}
+            if gate_status is not None:
+                out["ci_green_issues"] = len({(str(r.get("repo") or ""), r.get("number")) for r in rows if gate_of(r) == "success"})
+                out["gate"] = dict(Counter(g for g in (gate_of(r) for r in rows) if g))
+            return out
         models = [{**{k: v for k, v in g.items() if k != "key"}, "model": g["key"]} for g in group(eligible, lambda r: str(r.get("model") or "(none)"))]
         truncated_hubs = []
         for host in sorted(capped_since):
@@ -2153,6 +2187,12 @@ class Collector:
         self._hub_runs_ok: int = 0
         self._hub_runs_total: int = 0
         self._eff_rows: list[dict[str, Any]] | None = None
+        self._gate_cache: dict[str, tuple[str, float]] = {}
+        self._ranking: dict[str, Any] | None = None
+        self._ranking_next_at: float = 0.0
+        self._ranking_thread: threading.Thread | None = None
+        self._prices: dict[str, dict[str, Any]] = {}
+        self._prices_at: float = 0.0
         self._eff_next_attempt_at: float = 0.0
         self._eff_ok: int = 0
         self._eff_total: int = 0
@@ -2685,6 +2725,7 @@ class Collector:
                         "effort": raw.get("effort"),
                         "repeat_offer_count": raw.get("repeat_offer_count"),
                         "input_tokens": input_tokens,
+                        "output_tokens": executor_usage.get("output_tokens"),
                         "_hub_host": host,
                     }
                 )
@@ -2867,6 +2908,129 @@ class Collector:
             sys.stderr.write(f"[hive-watch] effective-models fetch: {ok}/{len(hub_urls)} hubs ok\n")
             sys.stderr.flush()
         return rows_all
+
+    def _gh_get_json(self, url: str, timeout: float = 10) -> Any:
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "hive-watch/1.0"}
+        if self.config.github_token:
+            headers["Authorization"] = f"Bearer {self.config.github_token}"
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as r:
+            return json.load(r)
+
+    def _fetch_gate_status(self, testbed_runs: list[dict[str, Any]]) -> dict[str, str]:
+        """Testbed quality-gate commit status per verified testbed PR URL.
+
+        Reads the ``testbed/quality-gate`` status on the PR head (posted by the
+        testbed repo's own workflow). Final states are re-checked every 15 min
+        (a push re-runs the gate), pending/unknown every 2 min; at most 20
+        lookups per collect so a burst never trips GitHub's rate limit.
+        """
+        now = time.monotonic()
+        urls = sorted({str(r.get("pr_url") or "") for r in testbed_runs if str(r.get("pr_verified")).lower() == "true" and r.get("pr_url")})
+        budget = 20
+        for url in urls:
+            state, at = self._gate_cache.get(url, ("", 0.0))
+            ttl = 900 if state in ("success", "failure", "error") else 120
+            if state and now - at < ttl:
+                continue
+            if budget <= 0:
+                break
+            m = re.match(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)", url)
+            if not m:
+                self._gate_cache[url] = ("unknown", now)
+                continue
+            budget -= 1
+            try:
+                pr = self._gh_get_json(f"https://api.github.com/repos/{m.group(1)}/pulls/{m.group(2)}")
+                sha = (pr.get("head") or {}).get("sha")
+                st = self._gh_get_json(f"https://api.github.com/repos/{m.group(1)}/commits/{sha}/status") if sha else {}
+                found = [x for x in (st.get("statuses") or []) if x.get("context") == TESTBED_GATE_CONTEXT]
+                self._gate_cache[url] = ((found[0].get("state") or "unknown") if found else "none", now)
+            except Exception:
+                if not state:
+                    self._gate_cache[url] = ("unknown", now - 60)
+        return {u: self._gate_cache[u][0] for u in urls if u in self._gate_cache}
+
+    def _ranking_hosts(self, hub_urls: list[str]) -> list[str]:
+        hosts = {u.split("//", 1)[-1].split("/", 1)[0] for u in hub_urls}
+        hosts |= {k for k in self._registry_names if "." in k}
+        testbed_hosts = {h for h in hosts if h.startswith(("172.", "127.", "localhost", "192.168."))}
+        return sorted(hosts - testbed_hosts)
+
+    def _refresh_model_ranking(self, hosts: list[str], combo_aliases: list[str], input_share: float | None) -> None:
+        def fetch(host: str) -> tuple[str, Any]:
+            req = urllib.request.Request(
+                f"https://{host}/api/contribute/effective-models",
+                headers={"User-Agent": "hive-watch/1.0", "Accept": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.config.model_ranking_timeout) as r:
+                    return host, json.load(r)
+            except Exception as exc:
+                return host, exc
+
+        started = dt.datetime.now(dt.timezone.utc)
+        payloads: dict[str, dict[str, Any]] = {}
+        hubs: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for host, res in pool.map(fetch, hosts):
+                ok = isinstance(res, dict)
+                if ok:
+                    payloads[host] = res
+                rows = mrank.hub_model_rows(res) if ok else []
+                hubs.append({
+                    "host": host,
+                    "name": self._registry_names.get(host) or host,
+                    "ok": ok,
+                    "error": None if ok else type(res).__name__,
+                    "models": len(rows),
+                    "runs": int(sum(float(r.get("runs") or 0) for r in rows)),
+                    "window": res.get("window") if ok else None,
+                    "runs_since": ((res.get("coverage") or {}).get("runs_since")) if ok else None,
+                })
+        if time.monotonic() - self._prices_at > 86400 or not self._prices:
+            try:
+                with urllib.request.urlopen(
+                    urllib.request.Request(self.config.price_list_url, headers={"User-Agent": "hive-watch/1.0"}),
+                    timeout=20,
+                ) as r:
+                    self._prices = mrank.build_price_index(json.load(r).get("data") or [])
+                    self._prices_at = time.monotonic()
+            except Exception:
+                pass
+        models = mrank.rank_models(
+            mrank.aggregate(payloads), self._prices, input_share=input_share, combo_aliases=combo_aliases
+        )
+        ranking = {
+            "generated_at": started.isoformat().replace("+00:00", "Z"),
+            "method": {**mrank.METHOD, "input_share": input_share or mrank.DEFAULT_INPUT_SHARE,
+                       "input_share_source": "measured from our hub runs" if input_share else "default",
+                       "price_list": self.config.price_list_url, "prices_known": len(self._prices)},
+            "hubs_ok": sum(1 for h in hubs if h["ok"]),
+            "hubs_total": len(hubs),
+            "hubs": hubs,
+            "windows": ["hub-default"],
+            "models": models[: self.config.model_ranking_max_rows],
+        }
+        with self._lock:
+            self._ranking = ranking
+
+    def _model_ranking(self, hub_urls: list[str], hub_runs: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Cross-hub model ranking, refreshed in a background thread (15 min)."""
+        if not self.config.model_ranking_enabled:
+            return None
+        now = time.monotonic()
+        busy = self._ranking_thread is not None and self._ranking_thread.is_alive()
+        if not busy and now >= self._ranking_next_at:
+            self._ranking_next_at = now + self.config.model_ranking_interval
+            hosts = self._ranking_hosts(hub_urls)
+            share = mrank.measured_input_share(hub_runs)
+            aliases = [self.config.ninerouter_combo] if self.config.ninerouter_combo else []
+            self._ranking_thread = threading.Thread(
+                target=self._refresh_model_ranking, args=(hosts, aliases, share), name="model-ranking", daemon=True
+            )
+            self._ranking_thread.start()
+        with self._lock:
+            return self._ranking
 
     def _fetch_hub_policies(self, hub_urls: list[str]) -> dict[str, Any]:
         """Fetch each hub's contributor admission policy (allowed models et al.).
@@ -3227,7 +3391,11 @@ class Collector:
         )
         testbed = {
             "repos": list(self.config.testbed_repos),
-            "kpi": compute_pr_kpi(testbed_hub_runs, self._roll_windows, now=now_dt, registry_names=registry_names),
+            "kpi": compute_pr_kpi(
+                testbed_hub_runs, self._roll_windows, now=now_dt, registry_names=registry_names,
+                gate_status=self._fetch_gate_status(testbed_hub_runs),
+            ),
+            "gate_context": TESTBED_GATE_CONTEXT,
             "offline": load_bench_summary(self.config.bench_summary_path) if self.config.bench_summary_path else None,
         }
 
@@ -3323,6 +3491,7 @@ class Collector:
             "model_floor": model_floor,
             "pr_kpi": pr_kpi,
             "testbed": testbed,
+            "model_ranking": self._model_ranking(hub_urls, hub_runs),
             "autoscale": load_autoscale_state(self.config.autoscale_state_path) if self.config.autoscale_state_path else None,
             "hub_auth": hub_auth,
             "ninerouter": ninerouter,

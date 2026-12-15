@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { handleMcpHttp } from "./mcp.js";
 
 const SECURITY_HEADERS = {
   "Content-Security-Policy":
@@ -152,6 +153,27 @@ export default {
     const authRes = checkViewerAuth(request, env);
     if (!authRes.ok) {
       return jsonResponse({ error: authRes.error }, authRes.status);
+    }
+
+    // Read-only MCP endpoint (stateless Streamable HTTP, POST only). Same viewer
+    // auth as /api/snapshot; tools only read the public snapshot.
+    if (path === "/mcp") {
+      const requireCfAccess = String(env.REQUIRE_CF_ACCESS ?? "true").toLowerCase() !== "false";
+      const allowedOrigins = String(env.MCP_ALLOWED_ORIGINS || "")
+        .split(",")
+        .map((o) => o.trim())
+        .filter(Boolean);
+      return handleMcpHttp(request, {
+        headers: SECURITY_HEADERS,
+        allowedOrigins,
+        cacheScope: requireCfAccess ? "private" : "public",
+        loadSnapshot: async () => {
+          const stub = env.SNAPSHOT_DO.get(env.SNAPSHOT_DO.idFromName("primary"));
+          const res = await stub.fetch("https://do/snapshot");
+          if (res.status !== 200) return null;
+          return JSON.parse(await res.text());
+        },
+      });
     }
 
     if (path === "/api/snapshot" && request.method === "GET") {

@@ -57,6 +57,11 @@ class Config:
     dashboard_api_token: str = ""
     push_url: str = ""
     push_token: str = ""
+    model_ranking_enabled: bool = True
+    model_ranking_interval: int = 900
+    model_ranking_timeout: int = 15
+    model_ranking_max_rows: int = 120
+    price_list_url: str = "https://openrouter.ai/api/v1/models"
     testbed_repos: list[str] = field(default_factory=lambda: ["repires/hive-testbed"])
     bench_summary_path: str = "/bench/bench-summary.json"
     autoscale_state_path: str = "/autoscale/state.json"
@@ -94,6 +99,11 @@ class Config:
             dashboard_api_token=os.environ.get("DASHBOARD_API_TOKEN", "").strip(),
             push_url=os.environ.get("PUSH_URL", "").strip(),
             push_token=os.environ.get("PUSH_TOKEN", "").strip(),
+            model_ranking_enabled=_env_bool("MODEL_RANKING", True),
+            model_ranking_interval=_env_int("MODEL_RANKING_INTERVAL", 900, minimum=120),
+            model_ranking_timeout=_env_int("MODEL_RANKING_TIMEOUT", 15, minimum=3),
+            model_ranking_max_rows=_env_int("MODEL_RANKING_MAX_ROWS", 120, minimum=10),
+            price_list_url=os.environ.get("PRICE_LIST_URL", "https://openrouter.ai/api/v1/models").strip(),
             testbed_repos=_env_list("TESTBED_REPOS") if os.environ.get("TESTBED_REPOS") is not None else ["repires/hive-testbed"],
             bench_summary_path=os.environ.get("BENCH_SUMMARY_PATH", "/bench/bench-summary.json").strip(),
             autoscale_state_path=os.environ.get("AUTOSCALE_STATE_PATH", "/autoscale/state.json").strip(),

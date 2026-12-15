@@ -2065,14 +2065,18 @@
     const t = w.totals || {};
     body.appendChild(el("p", { class: "meta-text" }, `${t.verified_prs ?? 0} verified PRs / ${t.issues ?? 0} distinct issues · ${t.runs ?? 0} eligible runs · ${w.churn_count ?? 0} restart abandonments excluded`));
     if ((w.models || []).length) {
-      body.appendChild(table("Testbed hive by model", ["Pinned model", "Eligible runs", "Distinct issues", "Verified PRs", "Issues with verified PR", "95% interval"],
+      const gateText = (g) => Object.entries(g || {}).map(([k, v]) => `${k}: ${v}`).join(", ") || "no verified PRs";
+      body.appendChild(table("Testbed hive by model", ["Pinned model", "Eligible runs", "Distinct issues", "Verified PRs", "Passed quality gate", "Issues with verified PR", "Issues passing the gate", "95% interval (gate)"],
         w.models.map((r) => el("tr", {},
           el("td", { class: "mono" }, String(r.model || "").replace(/^9router\//, "")),
           el("td", { class: "num mono" }, String(r.runs)),
           el("td", { class: "num mono" }, String(r.issues)),
           el("td", { class: "num mono" }, String(r.verified_prs)),
+          el("td", { class: "num mono", title: gateText(r.gate) }, r.ci_green_issues === undefined ? "—" : String(r.ci_green_issues)),
           el("td", {}, rateCell(r.rate, r.insufficient, r.runs)),
-          el("td", { class: "mono" }, ci(r.ci95))))));
+          el("td", {}, r.ci_green_issues === undefined ? el("span", { class: "meta-text" }, "—") : rateCell(r.ci_green_rate, r.insufficient, r.runs)),
+          el("td", { class: "mono" }, ci(r.ci_green_ci95 || r.ci95))))));
+      body.appendChild(el("p", { class: "meta-text" }, `A hub "verified" PR only proves the PR exists, is ours and targets the assigned repo. The ${tb.gate_context || "testbed/quality-gate"} workflow checks what the PR changed (syntax, gofmt, go build/vet/test of touched packages); "Issues passing the gate" is the quality-adjusted rate. Hover a gate count for success/failure/pending.`));
     } else {
       body.appendChild(el("p", { class: "meta-text" }, "No runs on the test hive yet."));
     }
@@ -2095,6 +2099,79 @@
     body.appendChild(el("p", { class: "meta-text" }, "The two instruments measure different things (live hub/relay path vs a bare agent on hidden tests); compare models within one instrument, never across. Rates exclude infrastructure failures, so a model that loses many runs to rate limits is measured on fewer attempts (see Excluded). Testbed runs are excluded from the production KPI. The test hive runs on a separate copy of the Hive code (not a hivecommons repo), so nothing here reaches the maintainers."));
   }
 
+
+  const rankingView = { sort: "rank", showAll: false };
+
+  function renderModelRanking(snap) {
+    const panel = document.querySelector('[data-panel="effectiveness"]');
+    if (!panel) return;
+    let card = document.getElementById("ranking-card");
+    if (!card) {
+      const sortBtn = (key, label) => {
+        const b = el("button", { type: "button", class: "pill pill-muted pill-btn", "data-sort": key, "aria-pressed": String(rankingView.sort === key) }, label);
+        b.addEventListener("click", () => { rankingView.sort = key; renderModelRanking(state.snapshot); });
+        return b;
+      };
+      const allBox = el("input", { type: "checkbox", id: "ranking-all" });
+      allBox.addEventListener("change", () => { rankingView.showAll = allBox.checked; renderModelRanking(state.snapshot); });
+      card = el("section", { class: "card", id: "ranking-card", "aria-labelledby": "h-ranking" },
+        el("div", { class: "card-header" },
+          el("div", { class: "card-title-group" },
+            el("h2", { id: "h-ranking" }, "Model ranking — every registered hub, every contributor"),
+            el("span", { class: "meta-text", id: "ranking-meta" }, "")),
+          el("div", { class: "card-actions", role: "group", "aria-label": "Sort ranking", style: "display:flex;gap:8px;flex-wrap:wrap;align-items:center" },
+            sortBtn("rank", "Most effective"), sortBtn("cost", "Most cost-effective"),
+            el("label", { for: "ranking-all", class: "meta-text" }, allBox, " show insufficient / unattributed"))),
+        el("div", { id: "ranking-body" }));
+      const tb = document.getElementById("testbed-card");
+      if (tb) panel.insertBefore(card, tb); else panel.appendChild(card);
+    }
+    card.querySelectorAll("button[data-sort]").forEach((b) => {
+      const on = b.dataset.sort === rankingView.sort;
+      b.setAttribute("aria-pressed", String(on));
+      b.className = `pill pill-${on ? "sky" : "muted"} pill-btn`;
+    });
+    const body = document.getElementById("ranking-body");
+    body.replaceChildren();
+    const mr = snap.model_ranking || null;
+    const meta = document.getElementById("ranking-meta");
+    if (!mr) { meta.textContent = ""; body.appendChild(el("p", { class: "meta-text" }, "Ranking not collected yet (first refresh runs in the background, every 15 min).")); return; }
+    meta.textContent = `${mr.hubs_ok}/${mr.hubs_total} hubs answered · refreshed ${String(mr.generated_at || "").replace("T", " ").slice(0, 16)}Z · prices: ${(mr.method || {}).prices_known || 0} list prices`;
+    const usd = (v) => (v === null || v === undefined ? "—" : v >= 1 ? `$${v.toFixed(2)}` : v >= 0.01 ? `$${v.toFixed(3)}` : `$${v.toFixed(4)}`);
+    const pct = (v) => (v === null || v === undefined ? "—" : `${v}%`);
+    const ci = (c) => (c ? `${c[0]}–${c[1]}%` : "—");
+    const kfmt = (n) => (n === null || n === undefined ? "—" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+    let rows = (mr.models || []).slice();
+    if (!rankingView.showAll) rows = rows.filter((m) => m.rank !== null && m.rank !== undefined);
+    if (rankingView.sort === "cost") {
+      rows.sort((a, b) => (a.cost_per_merged_usd ?? Infinity) - (b.cost_per_merged_usd ?? Infinity) || (a.rank ?? 1e9) - (b.rank ?? 1e9));
+    }
+    if (!rows.length) { body.appendChild(el("p", { class: "meta-text" }, "No model has enough runs yet.")); return; }
+    const tierPill = (m) => m.unattributed ? el("span", { class: "pill pill-muted" }, "unattributed")
+      : m.insufficient ? el("span", { class: "pill pill-muted" }, "insufficient")
+      : el("span", { class: `pill mono ${m.tier === "A" ? "pill-green" : m.tier === "D" ? "pill-red" : ""}` }, m.tier);
+    const priceTitle = (m) => m.price_source ? `${m.price_source}${m.price_in_per_mtok !== null ? ` · in $${m.price_in_per_mtok}/Mtok, out $${m.price_out_per_mtok}/Mtok` : ""}${m.free_route ? " · a :free route exists" : ""}` : "no list price found";
+    const heads = ["#", "Tier", "Model", "Hubs", "Runs", "Merged PRs", "Verified PR / run", "Merge rate", "Merged PR / run", "95% interval", "Tokens / run", "$ / merged PR", "Pareto"];
+    body.appendChild(el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Model ranking across hubs" },
+      el("table", { class: "data-table" },
+        el("thead", {}, el("tr", {}, ...heads.map((h, i) => el("th", { scope: "col", class: i >= 3 && i <= 11 && i !== 9 ? "num" : "" }, h)))),
+        el("tbody", {}, ...rows.map((m) => el("tr", {},
+          el("td", { class: "mono" }, m.rank ? `${m.tie_with_above ? "≈" : ""}${m.rank}` : "—"),
+          el("td", {}, tierPill(m)),
+          el("td", { class: "mono", title: (m.aliases || []).join(", ") }, m.model),
+          el("td", { class: "num mono", title: (m.hub_ranks || []).map((h) => `${h.host}: ${h.rank ? "#" + h.rank : h.bucket}`).join("\n") }, String(m.hubs)),
+          el("td", { class: "num mono" }, String(m.runs)),
+          el("td", { class: "num mono" }, String(m.merged_prs)),
+          el("td", { class: "num mono", title: ci(m.yield_ci95) }, pct(m.yield_rate)),
+          el("td", { class: "num mono", title: ci(m.merge_ci95) }, pct(m.merge_rate)),
+          el("td", { class: "num mono" }, pct(m.success_rate)),
+          el("td", { class: "mono" }, ci(m.ci95)),
+          el("td", { class: "num mono", title: `${m.usage_known_runs} runs reported usage` }, kfmt(m.tokens_per_run)),
+          el("td", { class: "num mono", title: priceTitle(m) + (m.hub_cost_per_merged_usd !== null && m.hub_cost_per_merged_usd !== undefined ? ` · hub-reported ${usd(m.hub_cost_per_merged_usd)}` : "") }, m.price_source === "local" ? "local" : usd(m.cost_per_merged_usd)),
+          el("td", {}, m.pareto ? el("span", { class: "pill pill-green" }, "frontier") : "")))))));
+    body.appendChild(el("p", { class: "meta-text" }, "Merged PR / run = (runs with a verified PR ÷ runs) × (merged ÷ merged + closed unmerged), summed over every hub's public effective-models ranking (all contributors, hub windows). Ranked by the lower bound of its 95% interval; ≈ marks a rank whose interval overlaps the row above (a tie within noise). Tiers: A ≥ 45%, B ≥ 30%, C ≥ 15%, D below. $ / merged PR = tokens per run × list price (input share measured from our runs, no cache discount, so an upper bound) × runs ÷ merged PRs; hover for the price source and any hub-reported cost. Frontier = no other model is both at least as effective and at least as cheap. Quality, cost and speed stay separate columns, as in akitaonrails.com's LLM benchmarks v4/v5."));
+  }
+
   function renderAll() {
     const snap = state.snapshot;
     if (!snap) return;
@@ -2114,6 +2191,7 @@
     memo("workdone", [snap.work_done, state.window], () => renderWorkDone(snap));
     memo("quality", [snap.quality, snap.model_floor, snap.hub_auth, snap.pr_kpi, state.window], () => renderQuality(snap));
     memo("testbed", [snap.testbed], () => renderTestbed(snap));
+    memo("ranking", [snap.model_ranking], () => renderModelRanking(snap));
     memo("models", [snap.ninerouter, state.modelSearch, state.modelSort, state.window], () => render9Router(snap));
     memo("relays", [snap.relays, state.relayFilter, state.relaySearch], () => renderRelays(snap));
     memo("prs", [snap.prs, state.prFilter, state.window], () => renderPRs(snap));

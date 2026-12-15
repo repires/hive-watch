@@ -95,10 +95,34 @@ Plain `wrangler deploy` uses `wrangler.toml` (template domain, no route) and its
 
 Then set `PUSH_URL=https://<your-domain>/api/ingest` and `PUSH_TOKEN=<INGEST_TOKEN>` on the host `hive-watch` container.
 
+## MCP server (`/mcp`)
+
+The Worker also serves a read-only [Model Context Protocol](https://modelcontextprotocol.io) server at `POST /mcp`, so LLM clients can query the fleet as tools instead of parsing the snapshot. Design and requirements: `docs/superpowers/specs/2026-12-15-hive-watch-mcp.md`.
+
+- **Transport**: stateless Streamable HTTP, JSON responses only (no SSE, no session id). `GET`/`DELETE` return `405`.
+- **Protocol versions**: 2026-07-28 (per-request `_meta`, `server/discover`, `Mcp-Method`/`Mcp-Name` headers) and the legacy `initialize` handshake for 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. JSON-RPC batches only for 2025-03-26.
+- **Security**: same viewer auth as `/api/snapshot`; it exposes nothing beyond the snapshot. A browser `Origin` other than the Worker's own gets `403`; add trusted origins as a comma list in the Worker var `MCP_ALLOWED_ORIGINS`. Bodies over 256 KiB get `413`.
+- **Tools** (all `readOnlyHint`, row limit default 20, max 200): `get_fleet_status`, `list_relays`, `list_hubs`, `get_hub`, `get_model_ranking`, `compare_models`, `get_testbed_results`, `get_effectiveness`, `list_tasks`, `list_prs`, `get_gateway_status`. `get_model_ranking` reports an error until the collector publishes `model_ranking`.
+- **Resources**: `hive-watch://snapshot/<section>` for each snapshot section (`summary`, `relays`, `prs`, `model_ranking`, ...).
+
+Add it to Claude Code:
+
+```bash
+claude mcp add --transport http hive-watch https://hive.pires.pro/mcp
+```
+
+Other clients: register a remote/"Streamable HTTP" MCP server with URL `https://hive.pires.pro/mcp` and no auth (for example in a client's `mcp.json`: `{"mcpServers": {"hive-watch": {"type": "http", "url": "https://hive.pires.pro/mcp"}}}`). If `REQUIRE_CF_ACCESS` is on, send `Authorization: Bearer <VIEWER_TOKEN>` as a header. Quick check with curl:
+
+```bash
+curl -s https://hive.pires.pro/mcp -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_fleet_status","arguments":{}}}'
+```
+
 ## Running Tests
 
 ```bash
 python3 -m unittest discover -s tests -v
+node --test worker/test/*.test.mjs
 ```
 
 ## License
