@@ -815,10 +815,19 @@
     document.querySelectorAll("[data-relay-filter]").forEach((b) => {
       b.textContent = `${pillLabels[b.dataset.relayFilter]} (${counts[b.dataset.relayFilter] ?? 0})`;
     });
+    const pinCounts = {};
+    for (const r of allRelays) {
+      const key = r.model || "unknown";
+      pinCounts[key] = (pinCounts[key] || 0) + 1;
+    }
+    const pinsEl = $("relay-pins-summary");
+    if (pinsEl) {
+      pinsEl.textContent = "Pinned models: " + Object.entries(pinCounts).sort((a, b) => b[1] - a[1]).map(([m, n]) => m.replace(/^9router\//, "") + " ×" + n).join(" · ");
+    }
     const tbody = $("relays-body");
     tbody.replaceChildren();
     if (!list.length) {
-      tbody.appendChild(el("tr", {}, el("td", { colspan: 4, class: "empty-cell" }, (snap.relays || []).length ? `No relays match — ${(snap.relays || []).length} total. Clear search or pick another state.` : "No relays reporting yet — collector may be starting or Docker is unreachable.")));
+      tbody.appendChild(el("tr", {}, el("td", { colspan: 5, class: "empty-cell" }, (snap.relays || []).length ? `No relays match — ${(snap.relays || []).length} total. Clear search or pick another state.` : "No relays reporting yet — collector may be starting or Docker is unreachable.")));
       return;
     }
 
@@ -838,7 +847,8 @@
         el("td", { class: "mono" }, el("button", { type: "button", class: "relay-name-btn mono", "data-fkey": `relay:${r.name}`, "aria-label": `Relay details for ${r.name}`, onclick: (e) => { e.stopPropagation(); openRelayDialog(r); } }, r.name)),
         el("td", {}, el("span", { class: `pill pill-${hiveTone} mono` }, `${r.hives_ready}/${r.hives_total}`)),
         el("td", {}, statusCell),
-        el("td", { class: "num mono col-optional" }, r.subagents ? String(r.subagents) : "—")
+        el("td", { class: "num mono col-optional" }, r.subagents ? String(r.subagents) : "—"),
+        el("td", { class: "mono col-optional", title: r.model || "" }, r.model ? r.model.replace(/^9router\//, "") : "—")
       );
       tbody.appendChild(tr);
     }

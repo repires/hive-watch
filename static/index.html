@@ -211,6 +211,8 @@
             <input id="relay-search" type="search" class="search-input" placeholder="Search relay name, repo, or issue…">
           </div>
 
+          <p class="meta-text" id="relay-pins-summary" aria-label="Configured pinned model per relay"></p>
+
           <div class="table-wrapper tall" tabindex="0" role="region" aria-labelledby="h-relays">
             <table class="data-table">
               <caption id="relays-table-caption" class="visually-hidden">Contributor relay containers</caption>
@@ -220,6 +222,7 @@
                   <th scope="col">Hives</th>
                   <th scope="col">Status / Active Task</th>
                   <th scope="col" class="num col-optional">Sub</th>
+                  <th scope="col">Pinned model</th>
                 </tr>
               </thead>
               <tbody id="relays-body">
