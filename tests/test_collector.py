@@ -22,7 +22,11 @@ from app.collector import (
     build_usage_index,
     attribute_task_models,
     compute_concurrency,
+    compute_pin_status,
     compute_pr_kpi,
+    load_bench_summary,
+    split_testbed_runs,
+    wilson_ci,
     compute_quality,
     compute_work_done,
     omitted_revoked_hosts,
@@ -1547,3 +1551,87 @@ class TestTokenRejections(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTestbed(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 15, 18, 0, tzinfo=dt.timezone.utc)
+
+    def _run(self, repo, number, model="m-a", verified=None):
+        return {"ts": "2026-12-15T10:00:00Z", "model": model, "repo": repo, "number": number,
+                "outcome": "completed", "pr_verified": verified, "_hub_host": "h"}
+
+    def test_wilson_bounds(self) -> None:
+        self.assertEqual(wilson_ci(0, 0), None)
+        lo, hi = wilson_ci(0, 20)
+        self.assertEqual(lo, 0.0)
+        self.assertAlmostEqual(hi, 16.1, places=1)
+        lo, hi = wilson_ci(10, 20)
+        self.assertAlmostEqual(lo, 29.9, places=1)
+        self.assertAlmostEqual(hi, 70.1, places=1)
+
+    def test_kpi_rows_carry_ci(self) -> None:
+        runs = [self._run("o/a", i, verified="true" if i < 2 else None) for i in range(20)]
+        m = compute_pr_kpi(runs, [], now=self.NOW)["24h"]["models"][0]
+        self.assertEqual(m["ci95"], list(wilson_ci(2, 20)))
+
+    def test_split_testbed_runs_by_repo(self) -> None:
+        runs = [self._run("repires/hive-testbed", 1), self._run("Repires/Hive-Testbed", 2), self._run("o/a", 3)]
+        prod, test = split_testbed_runs(runs, ["repires/hive-testbed"])
+        self.assertEqual([r["number"] for r in prod], [3])
+        self.assertEqual([r["number"] for r in test], [1, 2])
+        prod, test = split_testbed_runs(runs, [])
+        self.assertEqual(len(prod), 3)
+        self.assertEqual(test, [])
+
+    def test_load_bench_summary_allowlists_fields(self) -> None:
+        import json, os, tempfile
+        payload = {"generated_at": "2026-12-15T20:00:00Z", "suite": "s", "tasks": 12, "min_n": 20, "secret": "x",
+                   "models": [{"model": "9router/a", "attempts": 24, "resolved": 6, "rate": 25.0, "ci95": [12.0, 44.9],
+                               "insufficient": False, "outcomes": {"resolved": 6, "failed": 18}, "median_agent_seconds": 300,
+                               "tasks": 12, "extra": "drop"}]}
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump(payload, fh)
+        try:
+            out = load_bench_summary(fh.name)
+        finally:
+            os.unlink(fh.name)
+        self.assertNotIn("secret", out)
+        self.assertNotIn("extra", out["models"][0])
+        self.assertEqual(out["models"][0]["rate"], 25.0)
+        self.assertEqual(out["tasks"], 12)
+        self.assertIsNone(load_bench_summary("/nonexistent/bench.json"))
+
+
+class TestPinStatus(unittest.TestCase):
+    def _relay(self, name, model, subs):
+        return {"name": name, "model": model, "model_rotation": [],
+                "subscriptions": [{"hive": "https://" + h, "readiness": r} for h, r in subs]}
+
+    def test_active_and_disabled_per_hub_and_model(self) -> None:
+        relays = [
+            self._relay("r1", "m-a", [("h1", "connected"), ("h2", "connected")]),
+            self._relay("r2", "m-a", [("h1", "connecting")]),
+            self._relay("r3", "m-b", [("h1", "disabled")]),
+        ]
+        st = compute_pin_status(relays)
+        a1 = st[("h1", "m-a")]
+        self.assertEqual(a1["state"], "active")
+        self.assertEqual(a1["active"], ["r1", "r2"])
+        self.assertEqual(a1["connected"], 1)
+        self.assertEqual(a1["disabled"], [])
+        a2 = st[("h2", "m-a")]
+        self.assertEqual(a2["active"], ["r1"])
+        self.assertEqual(a2["disabled"], ["r2"])  # r2 is not subscribed to h2
+        b1 = st[("h1", "m-b")]
+        self.assertEqual(b1["state"], "disabled")
+        self.assertEqual(b1["disabled"], ["r3"])
+        b2 = st[("h2", "m-b")]
+        self.assertEqual(b2["state"], "disabled")
+        self.assertEqual(b2["pinned"], 1)
+
+    def test_rotation_relay_counts_for_each_model(self) -> None:
+        r = self._relay("r9", "rotation (2 models)", [("h1", "connected")])
+        r["model_rotation"] = ["m-a", "m-b"]
+        st = compute_pin_status([r])
+        self.assertEqual(st[("h1", "m-a")]["active"], ["r9"])
+        self.assertEqual(st[("h1", "m-b")]["active"], ["r9"])

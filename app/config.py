@@ -57,6 +57,8 @@ class Config:
     dashboard_api_token: str = ""
     push_url: str = ""
     push_token: str = ""
+    testbed_repos: list[str] = field(default_factory=lambda: ["repires/hive-testbed"])
+    bench_summary_path: str = "/bench/bench-summary.json"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -89,4 +91,6 @@ class Config:
             dashboard_api_token=os.environ.get("DASHBOARD_API_TOKEN", "").strip(),
             push_url=os.environ.get("PUSH_URL", "").strip(),
             push_token=os.environ.get("PUSH_TOKEN", "").strip(),
+            testbed_repos=_env_list("TESTBED_REPOS") if os.environ.get("TESTBED_REPOS") is not None else ["repires/hive-testbed"],
+            bench_summary_path=os.environ.get("BENCH_SUMMARY_PATH", "/bench/bench-summary.json").strip(),
         )

@@ -1305,6 +1305,87 @@ def omitted_revoked_hosts(known: dict[str, Any], subscribed_hosts: set) -> list[
     return [known[h] for h in sorted(known) if h not in subscribed_hosts]
 
 
+def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float] | None:
+    """Wilson 95% score interval for k successes in n trials, in percent."""
+    if n <= 0:
+        return None
+    k = max(0, min(k, n))
+    p = k / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / denom
+    return (round(max(0.0, centre - half) * 100, 1), round(min(1.0, centre + half) * 100, 1))
+
+
+def split_testbed_runs(hub_runs: list[dict[str, Any]], testbed_repos: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split hub runs into production and test-bed runs by issue repository."""
+    repos = {r.strip().lower() for r in testbed_repos if r and r.strip()}
+    prod: list[dict[str, Any]] = []
+    test: list[dict[str, Any]] = []
+    for r in hub_runs:
+        (test if str(r.get("repo") or "").lower() in repos else prod).append(r)
+    return prod, test
+
+
+BENCH_MODEL_FIELDS = ("model", "attempts", "resolved", "rate", "ci95", "insufficient", "outcomes", "median_agent_seconds", "tasks")
+
+
+def load_bench_summary(path: str) -> dict[str, Any] | None:
+    """Offline fail-to-pass benchmark summary (bench/bench.py report), allowlisted fields only."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    models = [{k: m.get(k) for k in BENCH_MODEL_FIELDS} for m in raw.get("models") or [] if isinstance(m, dict)]
+    return {"generated_at": raw.get("generated_at"), "suite": raw.get("suite"), "tasks": raw.get("tasks"), "min_n": raw.get("min_n"), "models": models}
+
+
+def compute_pin_status(relays: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Per (hub host, pinned model): which relays are active there and which are disabled.
+
+    Active = relay pinned to the model holds a subscription to the hub whose
+    readiness is not ``disabled``. Disabled = pinned relay without that
+    subscription (sync script dropped the hub) or with readiness disabled.
+    Every hub any relay subscribes to gets a row for every pinned model.
+    """
+    def host_of(url: str) -> str:
+        return url.split("//", 1)[-1].split("/", 1)[0]
+
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    hosts: set[str] = set()
+    for r in relays:
+        for m in _relay_declared_models(r):
+            by_model.setdefault(m, []).append(r)
+        for sub in r.get("subscriptions") or []:
+            if sub.get("hive"):
+                hosts.add(host_of(str(sub["hive"])))
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for host in sorted(hosts):
+        for model, pinned in sorted(by_model.items()):
+            active: list[str] = []
+            disabled: list[str] = []
+            connected = 0
+            for r in pinned:
+                sub = next((x for x in r.get("subscriptions") or [] if x.get("hive") and host_of(str(x["hive"])) == host), None)
+                readiness = str((sub or {}).get("readiness") or "")
+                if sub is None or readiness == "disabled":
+                    disabled.append(str(r.get("name")))
+                else:
+                    active.append(str(r.get("name")))
+                    connected += readiness == "connected"
+            out[(host, model)] = {
+                "state": "active" if active else "disabled",
+                "pinned": len(pinned),
+                "active": sorted(active, key=natural_key),
+                "disabled": sorted(disabled, key=natural_key),
+                "connected": connected,
+            }
+    return out
+
+
 def compute_pr_kpi(
     hub_runs: list[dict[str, Any]],
     roll_windows: list,
@@ -1351,7 +1432,8 @@ def compute_pr_kpi(
             issues = len(g["issues_set"])
             insufficient = 20 > g["runs"]
             rate = None if insufficient or issues == 0 else round(g["verified_prs"] * 100.0 / issues, 1)
-            out.append({"key": key, "runs": g["runs"], "issues": issues, "verified_prs": g["verified_prs"], "rate": rate, "insufficient": insufficient})
+            ci = wilson_ci(min(g["verified_prs"], issues), issues)
+            out.append({"key": key, "runs": g["runs"], "issues": issues, "verified_prs": g["verified_prs"], "rate": rate, "insufficient": insufficient, "ci95": list(ci) if ci else None})
         return out
 
     def window(cutoff: dt.datetime) -> dict[str, Any]:
@@ -3061,15 +3143,29 @@ class Collector:
             intervals=concurrency_intervals,
         )
 
+        prod_hub_runs, testbed_hub_runs = split_testbed_runs(hub_runs, self.config.testbed_repos)
         pr_kpi = compute_pr_kpi(
-            hub_runs, self._roll_windows, now=now_dt, registry_names=registry_names, capped_since=self._hub_runs_capped
+            prod_hub_runs, self._roll_windows, now=now_dt, registry_names=registry_names, capped_since=self._hub_runs_capped
         )
+        testbed = {
+            "repos": list(self.config.testbed_repos),
+            "kpi": compute_pr_kpi(testbed_hub_runs, self._roll_windows, now=now_dt, registry_names=registry_names),
+            "offline": load_bench_summary(self.config.bench_summary_path) if self.config.bench_summary_path else None,
+        }
+
+        pin_status = compute_pin_status(relays)
 
         def _floor_row(row: dict[str, Any]) -> dict[str, Any]:
             host = str(row.get("host") or "")
             pol = policies_by_host.get(host)
+            pin = pin_status.get((host, str(row.get("model") or "")))
             return {
                 **row,
+                "pin_state": pin["state"] if pin else None,
+                "pin_pinned": pin["pinned"] if pin else 0,
+                "pin_active": pin["active"] if pin else [],
+                "pin_disabled": pin["disabled"] if pin else [],
+                "pin_connected": pin["connected"] if pin else 0,
                 "name": registry_names.get(host) or host,
                 "allow_models": list(pol.get("allow_models") or []) if pol else [],
                 "reject_unknown_models": bool(pol and pol.get("reject_unknown_models")),
@@ -3143,6 +3239,7 @@ class Collector:
             "quality": quality,
             "model_floor": model_floor,
             "pr_kpi": pr_kpi,
+            "testbed": testbed,
             "hub_auth": hub_auth,
             "ninerouter": ninerouter,
             "relays": relay_summaries,

@@ -1379,7 +1379,19 @@
         const cls = blocked ? "pill pill-red" : r.status === "ranked" ? "pill pill-green" : r.status === "insufficient" ? "pill pill-amber" : r.status === "absent" ? "pill pill-red" : "pill pill-muted";
         const sym = r.status === "ranked" ? "✓ ranked" : r.status === "insufficient" ? "insufficient" : r.status === "absent" ? "absent" : "unavailable";
         const elig = blocked ? " · blocked here" : r.eligible === true && r.policy_strict ? " · allowed here" : "";
-        return el("span", { class: cls, title: r.model + " — " + r.status + " on this hub" + (blocked ? "; hub allowlist rejects this model when strict (relay must not connect here)" : "") }, short + " " + sym + elig);
+        const off = r.pin_state === "disabled";
+        const relays = r.pin_pinned ? (off ? ` · 0/${r.pin_pinned} relays` : ` · ${(r.pin_active || []).length}/${r.pin_pinned} relays, ${r.pin_connected || 0} connected`) : "";
+        const relayTitle = (r.pin_active || []).length ? "; active: " + r.pin_active.join(", ") : "";
+        const offTitle = (r.pin_disabled || []).length ? "; disabled: " + r.pin_disabled.join(", ") : "";
+        return el("span", { class: off ? "pill pill-muted" : cls, style: off ? "text-decoration:line-through;opacity:.75" : "", title: r.model + " — " + (off ? "DISABLED on this hub (no relay pinned to it subscribes here)" : "active on this hub") + "; rank: " + r.status + (blocked ? "; hub allowlist rejects this model when strict (relay must not connect here)" : "") + relayTitle + offTitle }, short + " " + sym + elig + relays);
+      };
+      const pinGroups = (pins) => {
+        const on = pins.filter((r) => r.pin_state !== "disabled");
+        const off = pins.filter((r) => r.pin_state === "disabled");
+        return [
+          el("div", {}, el("strong", { class: "meta-text" }, `Active (${on.length}): `), ...(on.length ? on.map(pinChip) : [el("span", { class: "meta-text" }, "none")])),
+          el("div", { style: "margin-top:4px" }, el("strong", { class: "meta-text" }, `Disabled (${off.length}): `), ...(off.length ? off.map(pinChip) : [el("span", { class: "meta-text" }, "none")])),
+        ];
       };
       const policyCell = (h2) => {
         if (!h2.policyAvailable) return el("span", { class: "pill pill-muted", title: "This hub does not publish its admission policy (older version) — eligibility unknown, never assumed blocked" }, "policy unknown");
@@ -1394,7 +1406,7 @@
       const pinsRows = Object.values(pinsByHub).sort((a, b) => String(a.name).localeCompare(String(b.name))).map((h2) => el("tr", {},
         el("td", {}, h2.name),
         el("td", {}, policyCell(h2), (h2.accepted || []).length ? el("div", { class: "meta-text", style: "font-size:11px" }, "ranked here: " + h2.accepted.join(", ")) : null),
-        el("td", {}, ...h2.pins.map(pinChip))));
+        el("td", {}, ...pinGroups(h2.pins))));
       breakdown.appendChild(el("div", {},
         el("h3", {}, "Our pinned models vs what each connected hive ranks/accepts"),
         el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Pinned models versus hub accepted models" },
@@ -1404,7 +1416,9 @@
               el("th", { scope: "col" }, "Hub model policy (settings)"),
               el("th", { scope: "col" }, "Our pins on this hub"))),
             el("tbody", {}, ...pinsRows)))));
-      breakdown.appendChild(el("p", { class: "meta-text" }, "Hub policy comes from each hive’s settings (GET /api/contribute/fleet policy: allow_models + reject_unknown_models). Strict = the hub rejects non-matching declared models at connect, so relays pinned to a blocked model must not connect there (sync script disables those hubs per relay). Ranked/insufficient/absent is the separate effectiveness ranking. Hubs without a published policy show “policy unknown” and are never treated as blocked."));
+      const omittedHubs = ((snap.hub_auth || {}).omitted) || [];
+      if (omittedHubs.length) breakdown.appendChild(el("p", { class: "meta-text" }, "Every pin disabled (hub dropped from all relays by the sync script): " + omittedHubs.map((h) => h.name || h.host).join(", ") + "."));
+      breakdown.appendChild(el("p", { class: "meta-text" }, "Active = at least one relay pinned to the model subscribes to this hub (counts: active/pinned relays, connected now); Disabled = no relay pinned to it subscribes here (the sync script dropped the hub for that model, or readiness is disabled). Hub policy comes from each hive’s settings (GET /api/contribute/fleet policy: allow_models + reject_unknown_models). Strict = the hub rejects non-matching declared models at connect, so relays pinned to a blocked model must not connect there (sync script disables those hubs per relay). Ranked/insufficient/absent is the separate effectiveness ranking. Hubs without a published policy show “policy unknown” and are never treated as blocked."));
     }
     const covStart = q.coverage_start ? fmtBucket(q.coverage_start, true) : "—";
     noteEl.textContent = "Deterministic measures only — hub terminal records, GitHub artifacts, and gateway logs; no AI evaluates agent output. Concluded = hub verdict/headless completion OR a verified GitHub artifact (matched PR, pr_opened event, or comment event). Inconclusive = hub idle exit (chrome_idle, exited without a conclusion) with no verified artifact. Relay-reported successes without a verified artifact are not counted as concluded. Fast-exit = under 120s. Comment verification uses the recent GitHub events feed (partial coverage: " + q.comment_events + " events). † window reaches before retained history (starts " + covStart + "). Coverage: " + q.hubs_ok + "/" + q.hubs_total + " hubs (" + q.hub_runs + " hub runs), " + q.local_runs + " local runs.";
@@ -2007,6 +2021,63 @@
     }
   }
 
+  function renderTestbed(snap) {
+    const panel = document.querySelector('[data-panel="effectiveness"]');
+    if (!panel) return;
+    let card = document.getElementById("testbed-card");
+    if (!card) {
+      card = el("section", { class: "card", id: "testbed-card", "aria-labelledby": "h-testbed" },
+        el("div", { class: "card-header" },
+          el("div", { class: "card-title-group" },
+            el("h2", { id: "h-testbed" }, "Testbed — models on a test copy of Hive"),
+            el("span", { class: "meta-text" }, "verified PRs / issues attempted per model · 20+ runs · Wilson 95% interval"))),
+        el("div", { id: "testbed-body" }));
+      panel.appendChild(card);
+    }
+    const body = document.getElementById("testbed-body");
+    body.replaceChildren();
+    const tb = snap.testbed || null;
+    if (!tb) { body.appendChild(el("p", { class: "meta-text" }, "No testbed data yet.")); return; }
+    const ci = (c) => (c ? `${c[0]}–${c[1]}%` : "—");
+    const rateCell = (rate, insufficient, n) => insufficient ? el("span", { class: "pill pill-muted mono" }, `insufficient data (${n} runs)`) : el("span", { class: `pill mono ${rate === 0 ? "pill-red" : "pill-green"}` }, `${rate}%`);
+    const table = (label, heads, rows) => el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": label },
+      el("table", { class: "data-table" },
+        el("thead", {}, el("tr", {}, ...heads.map((h, i) => el("th", { scope: "col", class: i === 0 || i >= heads.length - 2 ? "" : "num" }, h)))),
+        el("tbody", {}, ...rows)));
+    const w = ((tb.kpi || {})["7d"]) || {};
+    body.appendChild(el("h3", {}, `Live test hive (issues in ${(tb.repos || []).join(", ") || "—"}) — 7d`));
+    const t = w.totals || {};
+    body.appendChild(el("p", { class: "meta-text" }, `${t.verified_prs ?? 0} verified PRs / ${t.issues ?? 0} distinct issues · ${t.runs ?? 0} eligible runs · ${w.churn_count ?? 0} restart abandonments excluded`));
+    if ((w.models || []).length) {
+      body.appendChild(table("Testbed hive by model", ["Pinned model", "Eligible runs", "Distinct issues", "Verified PRs", "PRs / issue", "95% interval"],
+        w.models.map((r) => el("tr", {},
+          el("td", { class: "mono" }, String(r.model || "").replace(/^9router\//, "")),
+          el("td", { class: "num mono" }, String(r.runs)),
+          el("td", { class: "num mono" }, String(r.issues)),
+          el("td", { class: "num mono" }, String(r.verified_prs)),
+          el("td", {}, rateCell(r.rate, r.insufficient, r.runs)),
+          el("td", { class: "mono" }, ci(r.ci95))))));
+    } else {
+      body.appendChild(el("p", { class: "meta-text" }, "No runs on the test hive yet."));
+    }
+    const off = tb.offline;
+    body.appendChild(el("h3", {}, "Offline benchmark — fail-to-pass on merged Hive v6 fixes"));
+    if (off && (off.models || []).length) {
+      body.appendChild(el("p", { class: "meta-text" }, `${off.suite || "suite"} · ${off.tasks ?? "?"} validated tasks · hidden tests from the merged PR decide · generated ${String(off.generated_at || "").replace("T", " ").slice(0, 16)}Z`));
+      body.appendChild(table("Offline benchmark by model", ["Model", "Attempts", "Resolved", "Tasks", "Resolve rate", "95% interval"],
+        off.models.map((r) => el("tr", {},
+          el("td", { class: "mono" }, String(r.model || "").replace(/^9router\//, "")),
+          el("td", { class: "num mono" }, String(r.attempts ?? 0)),
+          el("td", { class: "num mono" }, String(r.resolved ?? 0)),
+          el("td", { class: "num mono" }, String(r.tasks ?? 0)),
+          el("td", {}, rateCell(r.rate, r.insufficient, r.attempts ?? 0)),
+          el("td", { class: "mono" }, ci(r.ci95))))));
+    } else {
+      body.appendChild(el("p", { class: "meta-text" }, "No offline benchmark results yet."));
+    }
+    body.appendChild(el("p", { class: "meta-text" }, "Testbed runs are excluded from the production KPI. The test hive runs on a separate copy of the Hive code (not a hivecommons repo), so nothing here reaches the maintainers."));
+  }
+
   function renderAll() {
     const snap = state.snapshot;
     if (!snap) return;
@@ -2024,7 +2095,8 @@
     memo("sources", [snap.sources], () => renderSources(snap));
     memo("usageChart", [snap.ninerouter && snap.ninerouter.timeseries, state.chartMetric, state.chartGran], () => renderUsageChart(snap));
     memo("workdone", [snap.work_done, state.window], () => renderWorkDone(snap));
-    memo("quality", [snap.quality, state.window], () => renderQuality(snap));
+    memo("quality", [snap.quality, snap.model_floor, snap.hub_auth, snap.pr_kpi, state.window], () => renderQuality(snap));
+    memo("testbed", [snap.testbed], () => renderTestbed(snap));
     memo("models", [snap.ninerouter, state.modelSearch, state.modelSort, state.window], () => render9Router(snap));
     memo("relays", [snap.relays, state.relayFilter, state.relaySearch], () => renderRelays(snap));
     memo("prs", [snap.prs, state.prFilter, state.window], () => renderPRs(snap));
