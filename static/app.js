@@ -193,11 +193,14 @@
     for (const win of ["24h", "7d"]) {
       const w = kpi[win] || {};
       const t = w.totals || {};
-      const rate = t.issues ? (t.verified_prs * 100 / t.issues).toFixed(1) + "%" : "insufficient data";
+      const rate = (t.runs || 0) >= 20 && t.issues ? (t.verified_prs * 100 / t.issues).toFixed(1) + "%" : `insufficient data, ${t.runs ?? 0} runs`;
       body.appendChild(el("div", { style: "display:flex;gap:8px;flex-wrap:wrap;align-items:baseline" },
         el("span", { class: "pill pill-muted mono" }, win),
         el("strong", {}, `${t.verified_prs ?? 0} verified PRs / ${t.issues ?? 0} distinct issues (${rate})`),
         el("span", { class: "meta-text" }, `${t.runs ?? 0} eligible runs · ${w.churn_count ?? 0} restart abandonments excluded`)));
+      if (w.truncated) {
+        body.appendChild(el("p", { class: "meta-text" }, `Undercount: ${(w.truncated_hubs || []).map((h) => `${h.name} (hub returns at most 500 runs; data from ${String(h.coverage_from).slice(0, 16).replace("T", " ")}Z)`).join(", ")}`));
+      }
       if ((w.churn_issues || []).length) {
         const shown = w.churn_issues.slice(0, 8).join(", ");
         body.appendChild(el("p", { class: "meta-text" }, `Churn-held issues (${w.churn_issues.length}): ${shown}${w.churn_issues.length > 8 ? " +" + (w.churn_issues.length - 8) + " more" : ""}`));
@@ -1331,10 +1334,10 @@
         const w = prKpi[win] || {};
         breakdown.appendChild(el("div", {},
           el("h3", {}, `Verified PRs per issue — ${win} (hub records only)`),
-          el("p", { class: "meta-text" }, `${w.totals?.verified_prs ?? 0} verified PRs / ${w.totals?.issues ?? 0} distinct issues · ${w.totals?.runs ?? 0} eligible runs · ${w.churn_count ?? 0} restart abandonments excluded as self-inflicted churn${(w.churn_issues || []).length ? " (held: " + w.churn_issues.slice(0, 10).join(", ") + (w.churn_issues.length > 10 ? " +" + (w.churn_issues.length - 10) + " more" : "") + ")" : ""}`)));
+          el("p", { class: "meta-text" }, `${w.totals?.verified_prs ?? 0} verified PRs / ${w.totals?.issues ?? 0} distinct issues · ${w.totals?.runs ?? 0} eligible runs · ${w.churn_count ?? 0} restart abandonments excluded as self-inflicted churn${(w.churn_issues || []).length ? " (held: " + w.churn_issues.slice(0, 10).join(", ") + (w.churn_issues.length > 10 ? " +" + (w.churn_issues.length - 10) + " more" : "") + ")" : ""}${w.truncated ? ` · undercount: ${(w.truncated_hubs || []).map((h) => h.name).join(", ")} returned the 500-run maximum, so runs before ${String((w.truncated_hubs || [])[0]?.coverage_from || "").slice(0, 10)} are missing` : ""}`)));
         const mt = kpiTable(`By model (${win})`, w.models || [], "Pinned model (requested)", (r) => String(r.model || "").replace(/^9router\//, ""));
         if (mt) breakdown.appendChild(mt);
-        const ht = kpiTable(`By hub (${win})`, w.hubs || [], "Hive", (r) => r.name || r.host);
+        const ht = kpiTable(`By hub (${win})`, w.hubs || [], "Hive", (r) => (r.name || r.host) + (r.truncated ? " (undercount: 500-run cap)" : ""));
         if (ht) breakdown.appendChild(ht);
       }
     }

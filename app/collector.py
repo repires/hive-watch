@@ -1291,6 +1291,10 @@ def _median(values: list[float]) -> float | None:
     return round((ordered[mid - 1] + ordered[mid]) / 2, 1)
 
 
+# /api/contribute/runs hard cap (hive taskRunsMaxLimit); the endpoint has no paging.
+HUB_RUNS_LIMIT = 500
+
+
 def roll_window_for(started_at: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
     """Window around a relay container start where disconnect abandonments are churn."""
     return (started_at - dt.timedelta(minutes=10), started_at + dt.timedelta(minutes=10))
@@ -1301,14 +1305,27 @@ def omitted_revoked_hosts(known: dict[str, Any], subscribed_hosts: set) -> list[
     return [known[h] for h in sorted(known) if h not in subscribed_hosts]
 
 
-def compute_pr_kpi(hub_runs: list[dict[str, Any]], roll_windows: list, *, now: dt.datetime, registry_names: dict[str, str] | None = None) -> dict[str, Any]:
+def compute_pr_kpi(
+    hub_runs: list[dict[str, Any]],
+    roll_windows: list,
+    *,
+    now: dt.datetime,
+    registry_names: dict[str, str] | None = None,
+    capped_since: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Verified PRs per distinct issue attempted, per model and per hub (hub records only).
 
     Restart abandonments (outcome abandoned, disconnect cause, inside a
     roll window around a relay container start) are excluded from every
     rate and reported separately as self-inflicted churn. Models/hubs with
     under 20 eligible runs get insufficient=True and rate=None.
+
+    Hubs cap /api/contribute/runs at 500 rows with no paging. ``capped_since``
+    maps a capped hub to its oldest returned run; a window that starts before
+    that point is marked truncated (per hub and overall) instead of silently
+    undercounting.
     """
+    capped_since = capped_since or {}
     def is_verified(r: dict[str, Any]) -> bool:
         return str(r.get("pr_verified")).lower() == "true"
 
@@ -1350,11 +1367,25 @@ def compute_pr_kpi(hub_runs: list[dict[str, Any]], roll_windows: list, *, now: d
             verified = sum(1 for r in rows if is_verified(r))
             return {"runs": len(rows), "issues": len(issues), "verified_prs": verified}
         models = [{**{k: v for k, v in g.items() if k != "key"}, "model": g["key"]} for g in group(eligible, lambda r: str(r.get("model") or "(none)"))]
+        truncated_hubs = []
+        for host in sorted(capped_since):
+            oldest = parse_iso_utc(str(capped_since[host] or ""))
+            if oldest is not None and oldest > cutoff:
+                truncated_hubs.append({"host": host, "name": (registry_names or {}).get(host) or host, "coverage_from": capped_since[host]})
+        truncated_hosts = {t["host"] for t in truncated_hubs}
         hubs = []
         for g in group(eligible, lambda r: str(r.get("_hub_host") or "")):
-            hubs.append({**{k: v for k, v in g.items() if k != "key"}, "host": g["key"], "name": (registry_names or {}).get(g["key"]) or g["key"]})
+            hubs.append({**{k: v for k, v in g.items() if k != "key"}, "host": g["key"], "name": (registry_names or {}).get(g["key"]) or g["key"], "truncated": g["key"] in truncated_hosts})
         churn_issues = sorted({f"{r.get('repo')}#{r.get('number')}" for r in churn if r.get("repo") and r.get("number") is not None})
-        return {"models": models, "hubs": hubs, "totals": totals_of(eligible), "churn_count": len(churn), "churn_issues": churn_issues}
+        return {
+            "models": models,
+            "hubs": hubs,
+            "totals": totals_of(eligible),
+            "churn_count": len(churn),
+            "churn_issues": churn_issues,
+            "truncated": bool(truncated_hubs),
+            "truncated_hubs": truncated_hubs,
+        }
 
     return {
         "24h": window(now - dt.timedelta(hours=24)),
@@ -1979,6 +2010,7 @@ class Collector:
         self._hub_auth_at: float = 0.0
         self._hub_auth_revoked: list[dict[str, Any]] = []
         self._hub_auth_known: dict[str, Any] = {}
+        self._hub_runs_capped: dict[str, str] = {}
         self._relay_starts: dict[str, str] = {}
         self._roll_windows: list[tuple[dt.datetime, dt.datetime]] = []
         self._last_refresh: float = 0.0
@@ -2457,9 +2489,9 @@ class Collector:
         if self._hub_runs is not None and self._hub_runs_next_attempt_at > time.monotonic():
             return self._hub_runs
         author = self.config.github_author
-        query = urllib.parse.urlencode({"username": author, "days": 8, "limit": 500})
+        query = urllib.parse.urlencode({"username": author, "days": 8, "limit": HUB_RUNS_LIMIT})
 
-        def fetch_one(url: str) -> list[dict[str, Any]]:
+        def fetch_one(url: str) -> tuple[list[dict[str, Any]], str | None]:
             host = url.split("//", 1)[-1].split("/", 1)[0]
             req = urllib.request.Request(
                 url.rstrip("/") + "/api/contribute/runs?" + query,
@@ -2501,19 +2533,29 @@ class Collector:
                         "_hub_host": host,
                     }
                 )
-            return slim
+            raw_runs = payload.get("runs") or []
+            capped_from = None
+            if len(raw_runs) >= HUB_RUNS_LIMIT:
+                stamps = [str(r.get("ts")) for r in raw_runs if r.get("ts")]
+                capped_from = min(stamps) if stamps else None
+            return slim, capped_from
 
         runs: list[dict[str, Any]] = []
+        capped: dict[str, str] = {}
         ok = 0
         with ThreadPoolExecutor(max_workers=min(8, len(hub_urls))) as pool:
             futures = {pool.submit(fetch_one, u): u for u in hub_urls}
             for fut in futures:
                 try:
-                    runs.extend(fut.result())
+                    rows, capped_from = fut.result()
+                    runs.extend(rows)
+                    if capped_from:
+                        capped[futures[fut].split("//", 1)[-1].split("/", 1)[0]] = capped_from
                     ok += 1
                 except Exception:
                     continue
         self._hub_runs = runs
+        self._hub_runs_capped = capped
         self._hub_runs_ok = ok
         self._hub_runs_total = len(hub_urls)
         backoff = 60 if ok == 0 else 120
@@ -3019,7 +3061,9 @@ class Collector:
             intervals=concurrency_intervals,
         )
 
-        pr_kpi = compute_pr_kpi(hub_runs, self._roll_windows, now=now_dt, registry_names=registry_names)
+        pr_kpi = compute_pr_kpi(
+            hub_runs, self._roll_windows, now=now_dt, registry_names=registry_names, capped_since=self._hub_runs_capped
+        )
 
         def _floor_row(row: dict[str, Any]) -> dict[str, Any]:
             host = str(row.get("host") or "")

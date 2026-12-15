@@ -1150,6 +1150,18 @@ class TestFetchHubRuns(unittest.TestCase):
             self.assertEqual(again, runs)
             self.assertEqual(urlopen.call_count, 1)
 
+    def test_fetch_records_capped_hub(self) -> None:
+        import json as json_mod
+
+        rows = [{"task_id": f"t{i}", "username": "repires", "repo": "o/a", "number": i,
+                 "ts": f"2026-12-15T{10 + i % 5:02d}:00:00Z"} for i in range(500)]
+        rows[-1]["ts"] = "2026-12-13T00:48:38Z"
+        collector = Collector(Config(github_author="repires"))
+        with patch("app.collector.urllib.request.urlopen",
+                   return_value=self._ok_response(json_mod.dumps({"runs": rows, "limit": 500, "returned": 500}).encode())):
+            collector._fetch_hub_runs(["https://school.example"])
+        self.assertEqual(collector._hub_runs_capped, {"school.example": "2026-12-13T00:48:38Z"})
+
     def test_fetch_skipped_without_author(self) -> None:
         collector = Collector(Config())
         with patch("app.collector.urllib.request.urlopen") as urlopen:
@@ -1387,6 +1399,18 @@ class TestPrKpi(unittest.TestCase):
         self.assertEqual(w["churn_issues"], ["o/a#7"])
         m = {x["model"]: x for x in w["models"]}
         self.assertEqual(m["m-a"]["runs"], 3)  # out-of-window + other-cause abandonments stay eligible
+
+    def test_capped_hub_marks_window_truncated(self) -> None:
+        runs = [self._run("2026-12-15T10:00:00Z", host="school.example"), self._run("2026-12-15T11:00:00Z", host="h1.example")]
+        capped = {"school.example": "2026-12-13T00:48:38Z"}
+        kpi = compute_pr_kpi(runs, [], now=self.NOW, capped_since=capped, registry_names={"school.example": "School"})
+        self.assertFalse(kpi["24h"]["truncated"])
+        self.assertEqual(kpi["24h"]["truncated_hubs"], [])
+        self.assertTrue(kpi["7d"]["truncated"])
+        self.assertEqual(kpi["7d"]["truncated_hubs"], [{"host": "school.example", "name": "School", "coverage_from": "2026-12-13T00:48:38Z"}])
+        hubs7 = {h["host"]: h for h in kpi["7d"]["hubs"]}
+        self.assertTrue(hubs7["school.example"]["truncated"])
+        self.assertFalse(hubs7["h1.example"]["truncated"])
 
     def test_omitted_revoked_hosts(self) -> None:
         known = {"k.example": {"host": "k.example", "name": "K Hive", "samples": 5},
