@@ -16,6 +16,7 @@ from app.collector import (
     build_usage_index,
     attribute_task_models,
     compute_concurrency,
+    compute_quality,
     compute_work_done,
     merge_model_failures,
     natural_key,
@@ -599,7 +600,11 @@ class TestUsageIndexAndSnapshotShape(unittest.TestCase):
         ):
             snap = collector.refresh_now(force_prs=True)
 
-        self.assertEqual(set(snap["sources"]), {"docker_relays", "hive_registry", "github_prs", "ninerouter_db", "ninerouter_gateway"})
+        self.assertEqual(set(snap["sources"]), {"docker_relays", "hive_registry", "github_prs", "ninerouter_db", "ninerouter_gateway", "hub_runs"})
+        self.assertEqual(snap["sources"]["hub_runs"], "skipped")
+        self.assertEqual(set(snap["quality"]["windows"]), {"today", "24h", "7d", "30d", "60d", "all"})
+        self.assertEqual(snap["quality"]["windows"]["all"]["runs"], 2)
+        self.assertEqual(snap["quality"]["hub_runs"], 0)
         self.assertNotIn("groups", snap["prs"])
         self.assertNotIn("successes", snap["tasks"])
         self.assertNotIn("failures", snap["tasks"])
@@ -954,6 +959,139 @@ class TestComputeConcurrency(unittest.TestCase):
         )
         self.assertEqual(degenerate["windows"]["all"]["tasks"], 1)
         self.assertEqual(degenerate["windows"]["all"]["peak"], 1)
+
+
+class TestComputeQuality(unittest.TestCase):
+    @staticmethod
+    def _t(hour: int, minute: int = 0) -> dt.datetime:
+        return dt.datetime(2026, 12, 15, hour, minute, tzinfo=dt.timezone.utc)
+
+    def _inputs(self, with_comment: bool = True):
+        local = [
+            {"task_id": "t1", "relay": "r1", "outcome": "success", "kind": "issue", "repo": "o/a", "number": 1,
+             "started_at": self._t(9), "ended_at": self._t(10), "duration_sec": 3600, "matched_pr": False, "events": []},
+            {"task_id": "t2", "relay": "r1", "outcome": "success", "kind": "issue", "repo": "o/b", "number": 2,
+             "started_at": self._t(10), "ended_at": self._t(10) + dt.timedelta(seconds=90), "duration_sec": 90,
+             "matched_pr": False, "events": ["stash_leftover"]},
+            {"task_id": "t3", "relay": "r2", "outcome": "success", "kind": "issue", "repo": "o/c", "number": 3,
+             "started_at": self._t(10), "ended_at": self._t(11), "duration_sec": 3600, "matched_pr": True, "events": []},
+        ]
+        hub = [
+            {"task_id": "t1", "ts": "2026-12-15T10:00:00Z", "repo": "o/a", "number": 1, "outcome": "completed",
+             "completion_signal": "chrome_idle", "verdict": "idle", "scenario": "idle_complete", "duration_s": 3600,
+             "_hub_host": "school.example"},
+            {"task_id": "t2", "ts": "2026-12-15T10:01:30Z", "repo": "o/b", "number": 2, "outcome": "completed",
+             "completion_signal": "verdict", "verdict": "no_work_needed", "scenario": "verdict_complete",
+             "duration_s": 90, "_hub_host": "school.example"},
+            {"task_id": "t9", "ts": "2026-12-15T11:00:00Z", "repo": "o/z", "number": 9, "outcome": "abandoned",
+             "abandon_cause": "disconnect", "scenario": "abandoned_disconnect", "duration_s": 600,
+             "_hub_host": "reef.example"},
+        ]
+        comments = (
+            [{"repo": "o/a", "number": 1, "created_at": self._t(10) + dt.timedelta(minutes=5)}] if with_comment else []
+        )
+        return local, hub, comments
+
+    def test_classification_and_rates(self) -> None:
+        local, hub, comments = self._inputs(with_comment=True)
+        out = compute_quality(local, hub, comments, now=self._t(12), hubs_ok=2, hubs_total=2)
+        win = out["windows"]["24h"]
+        self.assertEqual(win["runs"], 4)
+        self.assertEqual(win["hub_matched"], 3)
+        self.assertEqual(win["concluded"], 3)
+        self.assertEqual(win["concluded_rate"], 75.0)
+        self.assertEqual(win["idle_complete"], 1)
+        self.assertEqual(win["inconclusive"], 0)
+        self.assertEqual(win["verified_pr"], 1)
+        self.assertEqual(win["verified_comment"], 1)
+        self.assertEqual(win["abandoned"], 1)
+        self.assertEqual(win["fast_exit"], 1)
+        self.assertEqual(win["stash_exit"], 1)
+        self.assertEqual(win["median_duration_sec"], 2100.0)
+        self.assertEqual(out["matched_local"], 2)
+        self.assertEqual(out["hubs"][0]["name"], "school.example")
+        self.assertEqual(out["hubs"][0]["inconclusive"], 1)
+        self.assertEqual(out["relays"][0]["name"], "r1")
+        self.assertEqual(out["relays"][0]["fast_exit"], 1)
+
+    def test_idle_without_artifact_is_inconclusive(self) -> None:
+        local, hub, comments = self._inputs(with_comment=False)
+        out = compute_quality(local, hub, comments, now=self._t(12))
+        win = out["windows"]["24h"]
+        self.assertEqual(win["inconclusive"], 1)
+        self.assertEqual(win["inconclusive_rate"], 25.0)
+        self.assertEqual(win["concluded"], 2)
+        self.assertEqual(win["verified_comment"], 0)
+
+    def test_empty_inputs(self) -> None:
+        out = compute_quality([], [], [], now=self._t(12))
+        self.assertEqual(out["windows"]["all"]["runs"], 0)
+        self.assertEqual(out["windows"]["all"]["concluded_rate"], 0.0)
+        self.assertIsNone(out["coverage_start"])
+        self.assertEqual(out["hubs"], [])
+        self.assertEqual(out["relays"], [])
+
+
+class TestFetchHubRuns(unittest.TestCase):
+    def _ok_response(self, body: bytes):
+        from unittest.mock import MagicMock
+
+        ctx = MagicMock()
+        ctx.__enter__.return_value.read.return_value = body
+        return ctx
+
+    def test_fetch_filters_author_and_throttles(self) -> None:
+        import json as json_mod
+
+        payload = {
+            "runs": [
+                {"task_id": "t1", "username": "repires", "repo": "o/a", "number": 1, "outcome": "completed",
+                 "completion_signal": "chrome_idle", "verdict": "idle", "scenario": "idle_complete",
+                 "ts": "2026-12-15T10:00:00Z", "duration_s": 3600, "pane_tail": "secret-ish tail"},
+                {"task_id": "t2", "username": "someone-else", "repo": "o/b", "number": 2, "outcome": "failed",
+                 "ts": "2026-12-15T10:00:00Z"},
+            ]
+        }
+        collector = Collector(Config(github_author="repires"))
+        with patch(
+            "app.collector.urllib.request.urlopen",
+            return_value=self._ok_response(json_mod.dumps(payload).encode()),
+        ) as urlopen:
+            runs = collector._fetch_hub_runs(["https://school.example"])
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(runs[0]["task_id"], "t1")
+            self.assertEqual(runs[0]["_hub_host"], "school.example")
+            self.assertNotIn("pane_tail", runs[0])
+            self.assertNotIn("username", runs[0])
+            self.assertEqual(collector._hub_runs_ok, 1)
+            self.assertEqual(collector._hub_runs_total, 1)
+            req_url = urlopen.call_args[0][0].full_url
+            self.assertIn("username=repires", req_url)
+            again = collector._fetch_hub_runs(["https://school.example"])
+            self.assertEqual(again, runs)
+            self.assertEqual(urlopen.call_count, 1)
+
+    def test_fetch_skipped_without_author(self) -> None:
+        collector = Collector(Config())
+        with patch("app.collector.urllib.request.urlopen") as urlopen:
+            self.assertEqual(collector._fetch_hub_runs(["https://school.example"]), [])
+            urlopen.assert_not_called()
+
+    def test_fetch_partial_failure_counts_ok(self) -> None:
+        import json as json_mod
+        import urllib.error
+
+        def fake_urlopen(req, timeout=None):
+            if "bad.example" in req.full_url:
+                raise urllib.error.URLError("down")
+            return self._ok_response(json_mod.dumps({"runs": []}).encode())
+
+        collector = Collector(Config(github_author="repires"))
+        with patch("app.collector.urllib.request.urlopen", side_effect=fake_urlopen):
+            runs = collector._fetch_hub_runs(["https://bad.example", "https://good.example"])
+        self.assertEqual(runs, [])
+        self.assertEqual(collector._hub_runs_ok, 1)
+        self.assertEqual(collector._hub_runs_total, 2)
 
 
 if __name__ == "__main__":

@@ -117,6 +117,7 @@ except Exception:
 
 act_path = Path("/home/dev/.config/hive/relay-activity.jsonl")
 activity = []
+events = []
 if act_path.exists():
     try:
         with act_path.open("rb") as fh:
@@ -137,11 +138,23 @@ if act_path.exists():
                 d = json.loads(line)
                 if d.get("outcome"):
                     activity.append(d)
+                elif d.get("event") in ("pr_opened", "stash_leftover", "blocked_on_human", "revoked"):
+                    events.append(
+                        {
+                            "event": d.get("event"),
+                            "task_id": d.get("task_id"),
+                            "task_gen": d.get("task_gen"),
+                            "repo": d.get("repo"),
+                            "number": d.get("number"),
+                            "ts": d.get("ts"),
+                        }
+                    )
             except ValueError:
                 pass
     except OSError:
         pass
 out["activity"] = activity
+out["events"] = events
 
 try:
     r = subprocess.run(["tmux", "has-session", "-t", "=contributor"], capture_output=True, timeout=2)
@@ -1210,6 +1223,262 @@ def _is_transient_github_error(exc: BaseException) -> bool:
     return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError))
 
 
+def _hub_class(hub: dict[str, Any]) -> str:
+    outcome = hub.get("outcome")
+    if outcome == "abandoned":
+        return "abandoned"
+    if outcome == "failed":
+        return "failed"
+    if outcome == "completed":
+        signal = hub.get("completion_signal")
+        scenario = hub.get("scenario")
+        verdict = hub.get("verdict")
+        if signal == "chrome_idle" or scenario == "idle_complete" or verdict == "idle":
+            return "inconclusive_idle"
+        if signal == "verdict" or scenario == "verdict_complete":
+            return "concluded_verdict"
+        if scenario == "headless_complete":
+            return "concluded_headless"
+        return "completed_unknown"
+    return "unknown"
+
+
+def _median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return round(float(ordered[mid]), 1)
+    return round((ordered[mid - 1] + ordered[mid]) / 2, 1)
+
+
+def compute_quality(
+    local_runs: list[dict[str, Any]],
+    hub_runs: list[dict[str, Any]],
+    comment_events: list[dict[str, Any]],
+    *,
+    now: dt.datetime,
+    registry_names: dict[str, str] | None = None,
+    hubs_ok: int = 0,
+    hubs_total: int = 0,
+) -> dict[str, Any]:
+    """Per-run conclusion quality from local activity, hub records, GitHub.
+
+    Hub records are the terminal truth for whether an agent concluded
+    (verdict/headless) or exited idle with no conclusion; GitHub-matched
+    PRs and comment events are the artifact truth. A run is inconclusive
+    only when the hub saw an idle exit AND no verified artifact exists.
+    Local-only runs (hub unreachable or outside the hub window) fall back
+    to the relay outcome plus artifact checks.
+    """
+    registry_names = registry_names or {}
+
+    def comment_match(repo: Any, number: Any, lo: Any, hi: Any) -> bool:
+        if not repo or number is None or lo is None or hi is None:
+            return False
+        for ev in comment_events:
+            if ev.get("repo") != repo or ev.get("number") != number:
+                continue
+            created = ev.get("created_at")
+            if created is not None and lo <= created and created <= hi:
+                return True
+        return False
+
+    hub_by_task: dict[str, dict[str, Any]] = {}
+    for hub in hub_runs:
+        tid = str(hub.get("task_id") or "")
+        if tid:
+            hub_by_task[tid] = hub
+
+    def classify(local: dict[str, Any] | None, hub: dict[str, Any] | None) -> dict[str, Any]:
+        events = (local or {}).get("events") or []
+        artifact = None
+        if hub and (hub.get("pr_verified") or hub.get("pr_url")):
+            artifact = "pr"
+        elif local and local.get("matched_pr"):
+            artifact = "pr"
+        elif local and "pr_opened" in events:
+            artifact = "pr"
+        end = (local or {}).get("ended_at") if local else None
+        if end is None and hub:
+            end = parse_iso_utc(hub.get("ts"))
+        start = (local or {}).get("started_at") if local else None
+        if start is None and end is not None and hub and hub.get("duration_s") is not None:
+            start = end - dt.timedelta(seconds=float(hub["duration_s"]))
+        repo = (local or {}).get("repo") or (hub or {}).get("repo")
+        number = (local or {}).get("number") if local else (hub or {}).get("number")
+        if artifact is None and end is not None and start is not None:
+            if comment_match(repo, number, start, end + dt.timedelta(seconds=900)):
+                artifact = "comment"
+        hub_class = _hub_class(hub) if hub else "unmatched"
+        if hub:
+            local_class = hub_class
+        elif local:
+            oc = str(local.get("outcome") or "").lower()
+            if oc == "failure":
+                local_class = "failed"
+            elif oc == "cancelled":
+                local_class = "cancelled"
+            else:
+                local_class = "local_success"
+        else:
+            local_class = "unknown"
+        duration = None
+        if hub and hub.get("duration_s") is not None:
+            duration = float(hub["duration_s"])
+        elif local and local.get("duration_sec") is not None:
+            duration = float(local["duration_sec"])
+        return {
+            "ts": end,
+            "relay": (local or {}).get("relay"),
+            "hub_host": (hub or {}).get("_hub_host"),
+            "hub_class": hub_class,
+            "local_class": local_class,
+            "artifact": artifact,
+            "concluded": hub_class in ("concluded_verdict", "concluded_headless") or artifact is not None,
+            "inconclusive": hub_class == "inconclusive_idle" and artifact is None,
+            "fast_exit": duration is not None and duration < 120,
+            "stash_exit": "stash_leftover" in events,
+            "duration_s": duration,
+            "matched_hub": hub is not None,
+        }
+
+    merged: list[dict[str, Any]] = []
+    matched_local = 0
+    for local in local_runs:
+        hub = hub_by_task.get(str(local.get("task_id") or ""))
+        if hub:
+            matched_local += 1
+        merged.append(classify(local, hub))
+    local_task_ids = {str(r.get("task_id") or "") for r in local_runs}
+    for hub in hub_runs:
+        if str(hub.get("task_id") or "") not in local_task_ids:
+            merged.append(classify(None, hub))
+
+    coverage_start = None
+    for row in merged:
+        if row["ts"] is not None and (coverage_start is None or row["ts"] < coverage_start):
+            coverage_start = row["ts"]
+
+    cutoffs: dict[str, dt.datetime | None] = {
+        "today": now.replace(hour=0, minute=0, second=0, microsecond=0),
+        "24h": now - dt.timedelta(hours=24),
+        "7d": now - dt.timedelta(days=7),
+        "30d": now - dt.timedelta(days=30),
+        "60d": now - dt.timedelta(days=60),
+        "all": None,
+    }
+
+    def window_metrics(cutoff: dt.datetime | None) -> dict[str, Any]:
+        rows = [r for r in merged if r["ts"] is not None and (cutoff is None or r["ts"] >= cutoff)]
+        runs = len(rows)
+
+        def count(pred) -> int:
+            return sum(1 for r in rows if pred(r))
+
+        def rate(n: int) -> float:
+            return round(n / runs * 100, 1) if runs else 0.0
+
+        concluded = count(lambda r: r["concluded"])
+        inconclusive = count(lambda r: r["inconclusive"])
+        artifact_n = count(lambda r: r["artifact"] is not None)
+        fast = count(lambda r: r["fast_exit"])
+        return {
+            "window_start": _iso_ms(cutoff) if cutoff else None,
+            "truncated": cutoff is not None and coverage_start is not None and coverage_start > cutoff,
+            "runs": runs,
+            "hub_matched": count(lambda r: r["matched_hub"]),
+            "concluded": concluded,
+            "concluded_rate": rate(concluded),
+            "inconclusive": inconclusive,
+            "inconclusive_rate": rate(inconclusive),
+            "idle_complete": count(lambda r: r["hub_class"] == "inconclusive_idle"),
+            "verified_pr": count(lambda r: r["artifact"] == "pr"),
+            "verified_comment": count(lambda r: r["artifact"] == "comment"),
+            "verified_artifact": artifact_n,
+            "artifact_rate": rate(artifact_n),
+            "failed": count(lambda r: r["local_class"] == "failed"),
+            "abandoned": count(lambda r: r["local_class"] == "abandoned"),
+            "cancelled": count(lambda r: r["local_class"] == "cancelled"),
+            "fast_exit": fast,
+            "fast_exit_rate": rate(fast),
+            "stash_exit": count(lambda r: r["stash_exit"]),
+            "median_duration_sec": _median([r["duration_s"] for r in rows if r["duration_s"] is not None]),
+        }
+
+    hub_rows: dict[str, dict[str, Any]] = {}
+    for hub in hub_runs:
+        host = str(hub.get("_hub_host") or "")
+        entry = hub_rows.setdefault(
+            host,
+            {
+                "host": host,
+                "name": registry_names.get(host) or host,
+                "runs": 0,
+                "inconclusive": 0,
+                "concluded": 0,
+                "failed": 0,
+                "abandoned": 0,
+            },
+        )
+        entry["runs"] += 1
+        cls = _hub_class(hub)
+        if cls == "inconclusive_idle":
+            entry["inconclusive"] += 1
+        elif cls in ("concluded_verdict", "concluded_headless"):
+            entry["concluded"] += 1
+        elif cls == "failed":
+            entry["failed"] += 1
+        elif cls == "abandoned":
+            entry["abandoned"] += 1
+    hubs = sorted(hub_rows.values(), key=lambda e: (-e["inconclusive"], -e["runs"], e["host"]))
+
+    relay_rows: dict[str, dict[str, Any]] = {}
+    for row in merged:
+        if not row["relay"]:
+            continue
+        entry = relay_rows.setdefault(
+            row["relay"],
+            {"name": row["relay"], "runs": 0, "verified_artifact": 0, "inconclusive": 0, "fast_exit": 0, "durations": []},
+        )
+        entry["runs"] += 1
+        if row["artifact"] is not None:
+            entry["verified_artifact"] += 1
+        if row["inconclusive"]:
+            entry["inconclusive"] += 1
+        if row["fast_exit"]:
+            entry["fast_exit"] += 1
+        if row["duration_s"] is not None:
+            entry["durations"].append(row["duration_s"])
+    relays_out = [
+        {
+            "name": e["name"],
+            "runs": e["runs"],
+            "verified_artifact": e["verified_artifact"],
+            "inconclusive": e["inconclusive"],
+            "fast_exit": e["fast_exit"],
+            "median_duration_sec": _median(e["durations"]),
+        }
+        for e in relay_rows.values()
+    ]
+    relays_out.sort(key=lambda e: (-e["inconclusive"], -e["runs"], e["name"]))
+
+    return {
+        "coverage_start": _iso_ms(coverage_start) if coverage_start else None,
+        "coverage_end": _iso_ms(now),
+        "hub_runs": len(hub_runs),
+        "local_runs": len(local_runs),
+        "matched_local": matched_local,
+        "hubs_ok": hubs_ok,
+        "hubs_total": hubs_total,
+        "comment_events": len(comment_events),
+        "windows": {key: window_metrics(cutoff) for key, cutoff in cutoffs.items()},
+        "hubs": hubs,
+        "relays": relays_out,
+    }
+
+
 class Collector:
     """Thread-safe background collector with in-memory snapshot caching."""
 
@@ -1224,6 +1493,10 @@ class Collector:
         self._prs_next_attempt_at: float = 0.0
         self._gh_comments: list[dict[str, Any]] = []
         self._gh_comments_fetched_at: float = 0.0
+        self._hub_runs: list[dict[str, Any]] | None = None
+        self._hub_runs_next_attempt_at: float = 0.0
+        self._hub_runs_ok: int = 0
+        self._hub_runs_total: int = 0
         self._last_refresh: float = 0.0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1676,6 +1949,78 @@ class Collector:
             pass
         return self._prs, self._prs_error
 
+    def _fetch_hub_runs(self, hub_urls: list[str]) -> list[dict[str, Any]]:
+        """Fetch our contributor's run records from each subscribed hub.
+
+        Hubs serve public per-run truth at /api/contribute/runs (outcome,
+        completion verdict, scenario, failure reason) with pane tails
+        stripped for non-owner viewers. Throttled to 2 minutes; per-hub
+        failures degrade to partial coverage, never block the snapshot.
+        Only allowlisted fields are kept.
+        """
+        if not self.config.github_author or not hub_urls:
+            return self._hub_runs or []
+        if self._hub_runs is not None and self._hub_runs_next_attempt_at > time.monotonic():
+            return self._hub_runs
+        author = self.config.github_author
+        query = urllib.parse.urlencode({"username": author, "days": 8, "limit": 500})
+
+        def fetch_one(url: str) -> list[dict[str, Any]]:
+            host = url.split("//", 1)[-1].split("/", 1)[0]
+            req = urllib.request.Request(
+                url.rstrip("/") + "/api/contribute/runs?" + query,
+                headers={"User-Agent": "hive-watch/1.0", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                payload = json.load(resp)
+            slim: list[dict[str, Any]] = []
+            for raw in payload.get("runs") or []:
+                if str(raw.get("username") or "").lower() != author.lower():
+                    continue
+                slim.append(
+                    {
+                        "task_id": str(raw.get("task_id") or ""),
+                        "ts": raw.get("ts"),
+                        "repo": raw.get("repo"),
+                        "number": raw.get("number"),
+                        "outcome": raw.get("outcome"),
+                        "completion_signal": raw.get("completion_signal"),
+                        "verdict": raw.get("verdict"),
+                        "verdict_reason": str(raw.get("verdict_reason") or "")[:240] or None,
+                        "failure_kind": raw.get("failure_kind"),
+                        "reason": str(raw.get("reason") or "")[:240] or None,
+                        "scenario": raw.get("scenario"),
+                        "abandon_cause": raw.get("abandon_cause"),
+                        "duration_s": raw.get("duration_s"),
+                        "pr_verified": raw.get("pr_verified"),
+                        "pr_url": raw.get("pr_url"),
+                        "model": raw.get("model"),
+                        "backend": raw.get("backend"),
+                        "_hub_host": host,
+                    }
+                )
+            return slim
+
+        runs: list[dict[str, Any]] = []
+        ok = 0
+        with ThreadPoolExecutor(max_workers=min(8, len(hub_urls))) as pool:
+            futures = {pool.submit(fetch_one, u): u for u in hub_urls}
+            for fut in futures:
+                try:
+                    runs.extend(fut.result())
+                    ok += 1
+                except Exception:
+                    continue
+        self._hub_runs = runs
+        self._hub_runs_ok = ok
+        self._hub_runs_total = len(hub_urls)
+        backoff = 60 if ok == 0 else 120
+        self._hub_runs_next_attempt_at = time.monotonic() + backoff
+        if ok != len(hub_urls):
+            sys.stderr.write(f"[hive-watch] hub runs fetch: {ok}/{len(hub_urls)} hubs ok\n")
+            sys.stderr.flush()
+        return runs
+
     def refresh_now(self, force_prs: bool = False) -> dict[str, Any]:
         t0 = time.monotonic()
         docker_items = self._discover_docker_relays()
@@ -1692,6 +2037,15 @@ class Collector:
             prs, prs_error = fut_prs.result()
 
         relays = [normalize_relay(r) for r in raw_relays]
+        hub_urls = sorted(
+            {
+                str(s.get("hive") or "").rstrip("/")
+                for r in relays
+                for s in (r.get("subscriptions") or [])
+                if s.get("hive")
+            }
+        )
+        hub_runs = self._fetch_hub_runs(hub_urls)
         hives = aggregate_hives(relays, registry_names)
         with self._lock:
             previous_hives = (self._snapshot or {}).get("hives")
@@ -1736,6 +2090,18 @@ class Collector:
         total_subagents = sum(r["subagents"] for r in relay_summaries)
 
         # Aggregate recent tasks + resolve upstream model(s) per task
+        events_by_task: dict[str, list[str]] = {}
+        for raw in raw_relays:
+            for ev in raw.get("events") or []:
+                ev_name = str(ev.get("event") or "")
+                if not ev_name:
+                    continue
+                tid = str(ev.get("task_id") or "")
+                if tid:
+                    events_by_task.setdefault(tid, []).append(ev_name)
+                gen_key = f"{ev.get('task_gen')}:{ev.get('repo')}:{ev.get('number')}"
+                events_by_task.setdefault(gen_key, []).append(ev_name)
+
         runs: list[dict[str, Any]] = []
         concurrency_intervals: list[tuple[dt.datetime, dt.datetime, str]] = []
         model_task_ok: Counter[str] = Counter()
@@ -1789,6 +2155,9 @@ class Collector:
                         "url": f"https://github.com/{repo}/issues/{num}" if repo and num else None,
                         "ended_at": d.get("ended_at"),
                         "duration_sec": duration_sec,
+                        "_task_id": str(d.get("task_id") or ""),
+                        "_gen_key": f"{d.get('task_gen')}:{repo}:{num}",
+                        "_started_dt": started_dt,
                         "primary_model": pm,
                         "models": _slim_models(attr["models"]),
                         "model_attribution": attr["attribution"],
@@ -1839,6 +2208,27 @@ class Collector:
         for r in runs:
             r.update(resolve_task_github_status(r, prs))
 
+        quality_local: list[dict[str, Any]] = []
+        for r in runs:
+            tid = str(r.pop("_task_id", "") or "")
+            gen_key = str(r.pop("_gen_key", "") or "")
+            quality_local.append(
+                {
+                    "task_id": tid,
+                    "relay": r.get("relay"),
+                    "outcome": r.get("outcome"),
+                    "kind": r.get("kind"),
+                    "repo": r.get("repo"),
+                    "number": r.get("number"),
+                    "started_at": r.pop("_started_dt", None),
+                    "ended_at": parse_iso_utc(r.get("ended_at")),
+                    "duration_sec": r.get("duration_sec"),
+                    "matched_pr": bool(r.get("pr_ref"))
+                    or r.get("gh_status") in ("pr_open", "pr_draft", "pr_merged", "pr_closed"),
+                    "events": events_by_task.get(tid) or events_by_task.get(gen_key) or [],
+                }
+            )
+
         all_recent_tasks = runs[:500]
         work_done = compute_work_done(runs, prs, ninerouter.get("llm_windows"))
 
@@ -1868,6 +2258,24 @@ class Collector:
             error=counts.get("error", 0),
         )
 
+        comment_events = [
+            {
+                "repo": c.get("repo"),
+                "number": c.get("number"),
+                "created_at": parse_iso_utc(c.get("created_at")),
+            }
+            for c in (self._gh_comments or [])
+        ]
+        quality = compute_quality(
+            quality_local,
+            hub_runs,
+            comment_events,
+            now=now_dt,
+            registry_names=registry_names,
+            hubs_ok=self._hub_runs_ok,
+            hubs_total=self._hub_runs_total,
+        )
+
         snapshot = {
             "title": self.config.dashboard_title,
             "generated_at": now_dt.isoformat().replace("+00:00", "Z"),
@@ -1891,9 +2299,19 @@ class Collector:
                 "github_prs": "error" if prs_error else ("ok" if self.config.github_author else "skipped"),
                 "ninerouter_db": "ok" if ninerouter.get("llm_windows") else "unavailable",
                 "ninerouter_gateway": "ok" if ninerouter.get("healthy") else "down",
+                "hub_runs": (
+                    "skipped"
+                    if not self.config.github_author or not hub_urls
+                    else "ok"
+                    if self._hub_runs_total and self._hub_runs_ok == self._hub_runs_total
+                    else "partial"
+                    if self._hub_runs_ok
+                    else "unavailable"
+                ),
             },
             "work_done": work_done,
             "concurrency": concurrency,
+            "quality": quality,
             "ninerouter": ninerouter,
             "relays": relay_summaries,
             "hives": hives,

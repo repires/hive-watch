@@ -286,7 +286,21 @@
         </div>
       </section>
 
-      <section class="card" aria-labelledby="h-detailed-tasks">
+            <section class="card" aria-labelledby="h-run-quality">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 id="h-run-quality">Run Quality — Concluded vs Exited Empty</h2>
+            <span class="count-badge" id="quality-badge">—</span>
+          </div>
+          <span class="meta-text" id="quality-summary"></span>
+        </div>
+        <div class="concurrency-metrics" id="quality-metrics" role="group" aria-label="Run quality metrics for the selected window"></div>
+        <div id="quality-windows-wrap" class="table-wrapper" tabindex="0" role="region" aria-labelledby="h-run-quality"></div>
+        <div id="quality-breakdown"></div>
+        <p class="meta-text" id="quality-note"></p>
+      </section>
+
+<section class="card" aria-labelledby="h-detailed-tasks">
         <div class="card-header">
           <div class="card-title-group">
             <h2 id="h-detailed-tasks">Detailed Tasks</h2>

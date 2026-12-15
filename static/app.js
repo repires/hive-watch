@@ -976,6 +976,10 @@
     if (wd24 && wd24.tasks_total >= 20 && wd24.task_rate !== null && wd24.task_rate < 75) {
       items.push({ tone: "amber", text: `24h task success ${wd24.task_rate}% — ${wd24.tasks_fail} failures`, action: () => { setTab("work"); setTaskFilter("failure"); } });
     }
+    const q24 = (((snap.quality || {}).windows || {})["24h"]) || null;
+    if (q24 && q24.runs >= 10 && q24.inconclusive_rate >= 30) {
+      items.push({ tone: "amber", text: q24.inconclusive + " of " + q24.runs + " runs in 24h exited without a conclusion (" + q24.inconclusive_rate + "%)", action: () => setTab("work") });
+    }
     const gen = Date.parse(snap.generated_at || "");
     if (!Number.isNaN(gen) && (Date.now() - gen) / 1000 > staleThresholdSec(snap)) {
       items.push({ tone: "red", text: `Snapshot stale — last collector update ${formatAgo(snap.generated_at)}`, action: null });
@@ -1006,6 +1010,93 @@
     for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
     if (text) node.textContent = text;
     return node;
+  }
+
+  function renderQuality(snap) {
+    const metricsBox = $("quality-metrics");
+    const windowsWrap = $("quality-windows-wrap");
+    const breakdown = $("quality-breakdown");
+    const badge = $("quality-badge");
+    const summaryEl = $("quality-summary");
+    const noteEl = $("quality-note");
+    if (!metricsBox || !windowsWrap || !breakdown) return;
+    metricsBox.replaceChildren();
+    windowsWrap.replaceChildren();
+    breakdown.replaceChildren();
+    const q = snap.quality || null;
+    const win = q && q.windows ? (q.windows[state.window] || q.windows.all) : null;
+    const winLabel = state.window === "all" ? "all retained history" : state.window === "today" ? "today" : state.window;
+    if (!q || !win) {
+      badge.textContent = "—";
+      summaryEl.textContent = "";
+      noteEl.textContent = "Waiting for collector quality data…";
+      metricsBox.appendChild(el("p", { class: "empty-cell" }, "No run-quality data in this snapshot (collector not updated yet)."));
+      return;
+    }
+    const tile = (label, value, sub) => el("div", { class: "conc-tile" },
+      el("span", { class: "conc-tile-label" }, label),
+      el("span", { class: "conc-tile-value" }, value),
+      sub ? el("span", { class: "conc-tile-sub" }, sub) : null);
+    metricsBox.appendChild(tile("Runs", String(win.runs), win.hub_matched + " hub-matched"));
+    metricsBox.appendChild(tile("Concluded", win.concluded_rate + "%", win.concluded + " runs"));
+    metricsBox.appendChild(tile("Inconclusive", win.inconclusive_rate + "%", win.inconclusive + " exited without conclusion"));
+    metricsBox.appendChild(tile("Verified artifact", win.artifact_rate + "%", win.verified_pr + " PR · " + win.verified_comment + " comment"));
+    metricsBox.appendChild(tile("Fast-exit (<120s)", win.fast_exit_rate + "%", win.fast_exit + " runs"));
+    metricsBox.appendChild(tile("Median duration", win.median_duration_sec != null ? formatDuration(Math.round(win.median_duration_sec)) : "—", win.stash_exit + " stash exits"));
+    badge.textContent = win.concluded_rate + "% concluded";
+    summaryEl.textContent = winLabel + " · hub " + q.hubs_ok + "/" + q.hubs_total + " · matched " + q.matched_local + "/" + q.local_runs + " local";
+    const winKeys = ["today", "24h", "7d", "30d", "60d", "all"];
+    const winLabels = { today: "Today", "24h": "24h", "7d": "7d", "30d": "30d", "60d": "60d", all: "All" };
+    windowsWrap.appendChild(el("table", { class: "data-table" },
+      el("caption", { class: "visually-hidden" }, "Run conclusion quality by time window: concluded, inconclusive (exited without a conclusion), verified PR and comment artifacts, failures, abandoned, and fast exits"),
+      el("thead", {}, el("tr", {},
+        el("th", { scope: "col" }, "Window"),
+        el("th", { scope: "col", class: "num" }, "Runs"),
+        el("th", { scope: "col", class: "num" }, "Concluded %"),
+        el("th", { scope: "col", class: "num" }, "Inconclusive"),
+        el("th", { scope: "col", class: "num" }, "Verified PR"),
+        el("th", { scope: "col", class: "num" }, "Verified comment"),
+        el("th", { scope: "col", class: "num" }, "Failed"),
+        el("th", { scope: "col", class: "num" }, "Abandoned"),
+        el("th", { scope: "col", class: "num" }, "Fast-exit"))),
+      el("tbody", {}, ...winKeys.map((key) => {
+        const w = q.windows[key] || {};
+        const label = winLabels[key] + (w.truncated ? " †" : "");
+        return el("tr", {},
+          el("td", {}, state.window === key ? el("strong", {}, label) : label),
+          el("td", { class: "num mono" }, String(w.runs != null ? w.runs : "—")),
+          el("td", { class: "num mono" }, w.concluded_rate != null ? w.concluded_rate + "%" : "—"),
+          el("td", { class: "num mono" }, String(w.inconclusive != null ? w.inconclusive : "—")),
+          el("td", { class: "num mono" }, String(w.verified_pr != null ? w.verified_pr : "—")),
+          el("td", { class: "num mono" }, String(w.verified_comment != null ? w.verified_comment : "—")),
+          el("td", { class: "num mono" }, String(w.failed != null ? w.failed : "—")),
+          el("td", { class: "num mono" }, String(w.abandoned != null ? w.abandoned : "—")),
+          el("td", { class: "num mono" }, String(w.fast_exit != null ? w.fast_exit : "—")));
+      }))));
+    const hubRows = (q.hubs || []).map((h2) => el("tr", {},
+      el("td", {}, h2.name || h2.host || "—"),
+      el("td", { class: "num mono" }, String(h2.runs)),
+      el("td", { class: "num mono" }, String(h2.inconclusive)),
+      el("td", { class: "num mono" }, String(h2.concluded)),
+      el("td", { class: "num mono" }, String(h2.failed)),
+      el("td", { class: "num mono" }, String(h2.abandoned))));
+    const relayRows = (q.relays || []).map((r) => el("tr", {},
+      el("td", { class: "mono" }, r.name),
+      el("td", { class: "num mono" }, String(r.runs)),
+      el("td", { class: "num mono" }, String(r.verified_artifact)),
+      el("td", { class: "num mono" }, String(r.inconclusive)),
+      el("td", { class: "num mono" }, String(r.fast_exit)),
+      el("td", { class: "num mono" }, r.median_duration_sec != null ? formatDuration(Math.round(r.median_duration_sec)) : "—")));
+    const breakdownTable = (title, heads, rows, emptyText) => el("div", {},
+      el("h3", {}, title),
+      el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": title },
+        el("table", { class: "data-table" },
+          el("thead", {}, el("tr", {}, ...heads.map((h3) => el("th", { scope: "col", class: h3 === "" ? "" : "num" }, h3)))),
+          el("tbody", {}, ...(rows.length ? rows : [el("tr", {}, el("td", { colspan: String(heads.length), class: "empty-cell" }, emptyText))])))));
+    breakdown.appendChild(breakdownTable("By hub (worst inconclusive first)", ["", "Runs", "Inconclusive", "Concluded", "Failed", "Abandoned"], hubRows, "No hub run data yet"));
+    breakdown.appendChild(breakdownTable("By relay (retained local runs)", ["", "Runs", "Verified artifact", "Inconclusive", "Fast-exit", "Median duration"], relayRows, "No local runs yet"));
+    const covStart = q.coverage_start ? fmtBucket(q.coverage_start, true) : "—";
+    noteEl.textContent = "Concluded = hub verdict/headless completion OR a verified GitHub artifact (matched PR, pr_opened event, or comment event). Inconclusive = hub idle exit (chrome_idle, exited without a conclusion) with no verified artifact. Relay-reported successes without a verified artifact are not counted as concluded. Fast-exit = under 120s. Comment verification uses the recent GitHub events feed (partial coverage: " + q.comment_events + " events). † window reaches before retained history (starts " + covStart + "). Coverage: " + q.hubs_ok + "/" + q.hubs_total + " hubs (" + q.hub_runs + " hub runs), " + q.local_runs + " local runs.";
   }
 
   function renderCurrentWorking(snap) {
@@ -1608,7 +1699,7 @@
     if (!snap) return;
     const activeKey = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fkey : null;
     memo("kpis", [snap.summary, snap.ninerouter, snap.work_done, snap.prs, snap.tasks, snap.generated_at, state.window], () => renderKPIs(snap));
-    memo("attention", [snap.summary, snap.relays, snap.hives, snap.prs, snap.ninerouter, snap.work_done, snap.generated_at], () => renderAttention(snap));
+    memo("attention", [snap.summary, snap.relays, snap.hives, snap.prs, snap.ninerouter, snap.work_done, snap.quality, snap.generated_at], () => renderAttention(snap));
     memo("spark", [snap.tasks, state.window], () => renderSpark(snap));
     memo("concurrency", [snap.concurrency, state.window], () => renderConcurrency(snap));
     memo("recentFailures", [snap.tasks, state.window, [...state.newTaskKeys].sort().join(",")], () => renderRecentFailures(snap));
@@ -1619,6 +1710,7 @@
     memo("sources", [snap.sources], () => renderSources(snap));
     memo("usageChart", [snap.ninerouter && snap.ninerouter.timeseries, state.chartMetric, state.chartGran], () => renderUsageChart(snap));
     memo("workdone", [snap.work_done, state.window], () => renderWorkDone(snap));
+    memo("quality", [snap.quality, state.window], () => renderQuality(snap));
     memo("models", [snap.ninerouter, state.modelSearch, state.modelSort, state.window], () => render9Router(snap));
     memo("relays", [snap.relays, state.relayFilter, state.relaySearch], () => renderRelays(snap));
     memo("prs", [snap.prs, state.prFilter, state.window], () => renderPRs(snap));
