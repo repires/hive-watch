@@ -2315,7 +2315,7 @@
     const rows = rankingRows(snap).filter((m) => m.confidence === "high" && m.success_rate != null && (m.speed || {}).minutes_per_verified_pr != null && (m.speed.timed_runs || 0) >= 10);
     if (!rows.length) { box.appendChild(el("p", { class: "meta-text" }, "No high-confidence combination has 10+ timed runs and a verified PR in the run history yet (it grows every 15 min).")); return; }
     const front = new Set(rankingRows(snap).filter((m) => m.speed_pareto).map((m) => m.key || m.model));
-    const W = 900, H = 380, pl = 56, pr = 24, pt = 16, pb = 44;
+    const W = 900, H = 470, pl = 56, pr = 24, pt = 16, pb = 44;
     const mins = rows.map((m) => Math.max(1, m.speed.minutes_per_verified_pr));
     const lo = Math.max(1, Math.floor(Math.min(...mins) / 2)), hi = Math.max(lo * 4, Math.ceil(Math.max(...mins) * 1.3));
     const lx = (v) => pl + (Math.log(Math.max(lo, v)) - Math.log(lo)) / (Math.log(hi) - Math.log(lo)) * (W - pl - pr);
@@ -2335,7 +2335,7 @@
     const ours = ourModels(snap);
     // Number every point by accuracy (1 = most merged PRs per run); the table below lists them all.
     const pts = [...rows].sort((p, q) => q.success_rate - p.success_rate || p.speed.minutes_per_verified_pr - q.speed.minutes_per_verified_pr);
-    const placed = [];
+    const placed = [], pills = [];
     const fits = (bx) => bx.x0 >= pl && bx.x1 <= W - pr && bx.y0 >= pt - 2 && bx.y1 <= H - pb && !placed.some((o) => bx.x0 < o.x1 && bx.x1 > o.x0 && bx.y0 < o.y1 && bx.y1 > o.y0);
     pts.forEach((m, i) => {
       const tp = tierPillStyle(m), x = lx(m.speed.minutes_per_verified_pr), y = ly(m.success_rate), onF = front.has(m.key || m.model);
@@ -2349,29 +2349,54 @@
     pts.forEach((m, i) => {
       const x = lx(m.speed.minutes_per_verified_pr), y = ly(m.success_rate), onF = front.has(m.key || m.model);
       const name = `${i + 1} ` + (rlabel(m).length > 30 ? rlabel(m).slice(0, 29) + "…" : rlabel(m));
-      const w = name.length * 6.3, gap = (onF ? 10 : 8.5) + 4;
-      for (const [dx, dy] of [[gap, 4], [-gap - w, 4], [gap, -10], [gap, 18], [-gap - w, -10], [-gap - w, 18], [gap, -24], [gap, 32]]) {
-        const bx = { x0: x + dx, x1: x + dx + w, y0: y + dy - 10, y1: y + dy + 2 };
+      // Label = number + name, then the score and a tier pill coloured like the ranking table.
+      const tp = tierPillStyle(m), score = `${m.success_rate}%`;
+      const w = (name.length + 1) * (onF ? 7.2 : 6.6) + score.length * 7.4 + tp.text.length * 6.6 + 22, gap = (onF ? 10 : 8.5) + 4;
+      for (const [dx, dy] of [[gap, 4], [-gap - w, 4], [gap, -10], [gap, 18], [-gap - w, -10], [-gap - w, 18], [gap, -24], [gap, 32], [-gap - w, -24], [-gap - w, 32], [-w / 2, -16], [-w / 2, 26], [gap, -38], [gap, 46], [-gap - w, -38], [-gap - w, 46], [-w / 2, -32], [-w / 2, 42], [gap + 20, -52], [-gap - w - 20, -52], [gap + 20, 60], [-gap - w - 20, 60]]) {
+        const bx = { x0: x + dx, x1: x + dx + w, y0: y + dy - 11, y1: y + dy + 4 };
         if (!fits(bx)) continue;
         placed.push(bx);
-        svg.appendChild(svgEl("text", { x: x + dx, y: y + dy, fill: "currentColor", "font-size": "11", "font-weight": onF ? "600" : "400" }, name));
+        if (Math.abs(dy) > 20) {  // far label: thin leader line back to its point
+          const lxp = dx > 0 ? x + dx - 2 : dx < -w / 2 - 1 ? x + dx + w + 2 : x, lyp = dy > 0 ? y + dy - 11 : y + dy + 3;
+          svg.insertBefore(svgEl("line", { x1: x, y1: y, x2: lxp, y2: lyp, stroke: "var(--text-secondary)", "stroke-width": "1", opacity: "0.6" }), svg.firstChild.nextSibling);
+        }
+        const t = svgEl("text", { x: x + dx, y: y + dy, fill: "currentColor", "font-size": "11", "font-weight": onF ? "600" : "400" }, name);
+        t.appendChild(svgEl("tspan", { dx: "6", "font-weight": "700", "font-family": "var(--font-mono, monospace)" }, score));
+        svg.appendChild(t);
+        pills.push([t, tp]);
         break;
       }
     });
     const summary = "Speed versus accuracy. Frontier: " + fpts.map((m) => `${rlabel(m)} ${m.success_rate}% at ${Math.round(m.speed.minutes_per_verified_pr)} agent-minutes per verified PR`).join("; ");
     box.appendChild(el("div", { class: "ranking-forest-wrap", tabindex: "0", role: "region", "aria-label": "Speed and accuracy chart (scrolls sideways on small screens)" }, el("div", { role: "img", "aria-label": summary }, svg)));
+    const placePills = () => {
+      for (const [t, tp] of pills) {
+        let bb; try { bb = t.getBBox(); } catch { bb = null; }
+        if (!bb || !bb.width) return false;
+        const pw = tp.text.length * 6.6 + 10, px = bb.x + bb.width + 5, py = Number(t.getAttribute("y"));
+        svg.appendChild(svgEl("rect", { x: px, y: py - 10, width: pw, height: 14, rx: 7, fill: tp.bg }));
+        svg.appendChild(svgEl("text", { x: px + pw / 2, y: py + 1, "text-anchor": "middle", fill: tp.fg, "font-size": "10", "font-weight": "700" }, tp.text));
+      }
+      return true;
+    };
+    // The ranking panel may be hidden (other tab); measure once it is visible.
+    if (!placePills()) {
+      const ro = new ResizeObserver(() => { if (!svg.isConnected || (svg.getBoundingClientRect().width && placePills())) ro.disconnect(); });
+      ro.observe(svg);
+    }
     box.appendChild(el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Speed and accuracy points" },
       el("table", { class: "data-table" },
-        el("thead", {}, el("tr", {}, ...["#", "Combination", "Merged PR / run", "Agent-min / verified PR", "Median min / run", "Verified PR / agent-h", "Timed runs", "Frontier"].map((h, i) => el("th", { scope: "col", class: i > 1 ? "num" : "" }, h)))),
+        el("thead", {}, el("tr", {}, ...["#", "Combination", "Score: merged PR / run", "Tier", "Agent-min / verified PR", "Median min / run", "Verified PR / agent-h", "Timed runs", "Frontier"].map((h, i) => el("th", { scope: "col", class: i > 1 ? "num" : "" }, h)))),
         el("tbody", {}, ...pts.map((m, i) => el("tr", {},
           el("td", { class: "mono" }, el("span", { class: `pill mono ${TIER_PILL[m.tier] || ""}` }, String(i + 1))),
-          el("td", { class: "mono" }, rlabel(m)), el("td", { class: "num mono" }, `${m.success_rate}%`),
+          el("td", { class: "mono" }, rlabel(m)), el("td", { class: "num mono", title: m.ci95 ? `95% interval ${m.ci95.join("–")}%` : "" }, el("strong", {}, `${m.success_rate}%`)),
+          el("td", { class: "num" }, el("span", { class: `pill mono ${TIER_PILL[m.tier] || ""}` }, m.tier || "—")),
           el("td", { class: "num mono" }, String(Math.round(m.speed.minutes_per_verified_pr))),
           el("td", { class: "num mono" }, String(Math.round(m.speed.median_minutes_per_run))),
           el("td", { class: "num mono" }, m.speed.verified_prs_per_agent_hour != null ? m.speed.verified_prs_per_agent_hour.toFixed(2) : "—"),
           el("td", { class: "num mono" }, String(m.speed.timed_runs)),
           el("td", { class: "num" }, front.has(m.key || m.model) ? el("span", { class: "pill pill-sky" }, "frontier") : "")))))));
-    box.appendChild(el("p", { class: "meta-text" }, `Accuracy and speed are separate knobs, so neither is folded into the other. Speed = every timed agent-minute, failed runs included, divided by verified PRs, so a model that fails fast does not look fast. Each point is a high-confidence combination with 10+ timed runs and at least one verified PR; colour = tier, number = row in the table below (1 = most accurate), hover a point for its values; ringed in blue = a model our relays declare; dashed line = frontier (no other point is both at least as accurate and at least as fast). Durations come from the hubs' run feed (all contributors) kept in the collector's run history${rankingView.hub || rankingView.repo ? "; with a filter, accuracy is the slice's and speed the slice's" : ""}. For an operator's choice, not an automatic switch.`));
+    box.appendChild(el("p", { class: "meta-text" }, `Accuracy and speed are separate knobs, so neither is folded into the other. Speed = every timed agent-minute, failed runs included, divided by verified PRs, so a model that fails fast does not look fast. Each point is a high-confidence combination with 10+ timed runs and at least one verified PR; colour = tier; each label shows the score (merged PR per run) and tier pill as in the ranking table; number = row in the table below (1 = highest score); hover a point for its values; ringed in blue = a model our relays declare; dashed line = frontier (no other point is both at least as accurate and at least as fast). Durations come from the hubs' run feed (all contributors) kept in the collector's run history${rankingView.hub || rankingView.repo ? "; with a filter, accuracy is the slice's and speed the slice's" : ""}. For an operator's choice, not an automatic switch.`));
   }
 
   function renderRankingCompare(snap) {
