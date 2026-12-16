@@ -80,7 +80,12 @@ class TestRank(unittest.TestCase):
         flash = by["flash-2"]
         self.assertEqual(flash["confidence"], "high")
         self.assertLess(top["rank"], flash["rank"])
-        self.assertTrue(flash["pareto"] and top["pareto"])  # cheaper vs better: both on the frontier
+        # Fewer than 30 merged PRs with a cost: not on the frontier (benchmarks rule).
+        self.assertFalse(flash["cost_sufficient"] or flash["pareto"])  # ~6 merged PRs with a cost
+        self.assertTrue(top["cost_sufficient"] and top["pareto"])  # 38: alone on the frontier
+        relaxed = {r["model"]: r for r in mr.rank_models(mr.aggregate(self.payloads()), mr.build_price_index(PRICES),
+                                                         input_share=0.9, min_cost_n=0)}
+        self.assertTrue(relaxed["flash-2"]["pareto"] and relaxed["claude-x-1"]["pareto"])  # cheaper vs better
         self.assertEqual(flash["cost_rank"], 1)
         self.assertTrue(by["tiny"]["insufficient"])
         self.assertEqual(by["tiny"]["confidence"], "low")

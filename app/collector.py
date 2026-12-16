@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
+from . import benchmarks as bench
 from . import model_ranking as mrank
 
 TESTBED_GATE_CONTEXT = "testbed/quality-gate"
@@ -3029,6 +3030,26 @@ class Collector:
             mrank.aggregate(combined_src, by_effort=True), self._prices, input_share=input_share,
             combo_aliases=combo_aliases, own_usage=own_usage_effort, merge_fallback=fallback,
         )
+        bench_summary = None
+        if self.config.benchmarks_url:
+            try:
+                with urllib.request.urlopen(
+                    urllib.request.Request(self.config.benchmarks_url, headers={"User-Agent": "hive-watch/1.0", "Accept": "application/json"}),
+                    timeout=self.config.model_ranking_timeout,
+                ) as r:
+                    bench_summary = bench.summarize(json.load(r))
+                bench_summary["ok"] = True
+            except Exception as exc:
+                bench_summary = {"ok": False, "error": type(exc).__name__}
+            bench_summary["url"] = self.config.benchmarks_url
+            bench_summary["method"] = bench.METHOD
+        authored = bench.by_join_key(bench_summary)
+        for m in models + rollup:
+            b = authored.get(bench.join_key(m["model"]))
+            m["benchmark"] = None if b is None else {
+                k: b[k] for k in ("key", "records", "merged", "merge_rate", "ci_green_first_try", "revert_rate_14d",
+                                  "cost_per_merged_usd", "cost_sufficient", "cost_coverage", "median_hours_to_merge", "hives")
+            }
         ranking = {
             "generated_at": started.isoformat().replace("+00:00", "Z"),
             "method": {**mrank.METHOD, "input_share": input_share or mrank.DEFAULT_INPUT_SHARE,
@@ -3041,7 +3062,13 @@ class Collector:
             "unit": "model+effort",
             "models": models[: self.config.model_ranking_max_rows * 2],
             "effort_hubs": len(effort_payloads),
-            "model_rollup": rollup[: self.config.model_ranking_max_rows],
+            # Per-model rows are only the merge-rate fallback: keep them slim.
+            "model_rollup": [
+                {k: m.get(k) for k in ("model", "runs", "merged_prs", "closed_unmerged", "merge_rate", "merge_ci95",
+                                       "success_rate", "ci95", "rank", "confidence")}
+                for m in rollup[: self.config.model_ranking_max_rows]
+            ],
+            "benchmarks": bench_summary,
         }
         with self._lock:
             self._ranking = ranking

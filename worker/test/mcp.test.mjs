@@ -108,6 +108,9 @@ function fixture({ withRanking = true } = {}) {
         { model: "9router/gamma-tiny", provider: "p", rank: null, success_rate: null, cost_per_verified_usd: 0.1, insufficient: true, tier: "unranked", pareto: false },
       ],
       unit: "model+effort",
+      benchmarks: { ok: true, generated_at: "2026-12-16T00:00:00Z", records: 100, hives: 3, method: { unit: "pr" },
+        roles: { author: { models: [{ key: "claude-x", records: 60 }, { key: "glm-5", records: 30 }], harnesses: [{ key: "copilot", records: 70 }] },
+                 reviewer: { models: [{ key: "claude-x", records: 40 }], harnesses: [] } } },
     };
   }
   return s;
@@ -399,7 +402,7 @@ describe("tools/list", () => {
     const tools = listTools();
     const names = tools.map((t) => t.name).sort();
     assert.deepEqual(names, [
-      "compare_models", "get_effectiveness", "get_fleet_status", "get_gateway_status", "get_hub",
+      "compare_models", "get_benchmarks", "get_effectiveness", "get_fleet_status", "get_gateway_status", "get_hub",
       "get_model_ranking", "get_testbed_results", "list_hubs", "list_prs", "list_relays", "list_tasks",
     ]);
     for (const t of tools) {
@@ -491,6 +494,18 @@ describe("tools", () => {
     s = (await tool("get_model_ranking", { model: "ALPHA" })).structuredContent;
     assert.deepEqual(s.models.map((m) => m.model), ["9router/alpha-large"]);
     assert.equal(s.unit, "model+effort");
+  });
+
+  test("get_benchmarks roles, groups and filter", async () => {
+    let s = (await tool("get_benchmarks", {})).structuredContent;
+    assert.deepEqual(s.rows.map((r) => r.key), ["claude-x", "glm-5"]);
+    assert.equal(s.records, 100);
+    s = (await tool("get_benchmarks", { group: "harness" })).structuredContent;
+    assert.deepEqual(s.rows.map((r) => r.key), ["copilot"]);
+    s = (await tool("get_benchmarks", { role: "reviewer", model: "CLAUDE" })).structuredContent;
+    assert.equal(s.rows[0].records, 40);
+    const r = await tool("get_benchmarks", {}, fixture({ withRanking: false }));
+    assert.equal(r.isError, true);
   });
 
   test("get_model_ranking without model_ranking -> isError with clear message", async () => {

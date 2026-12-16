@@ -390,6 +390,47 @@ const TOOL_DEFS = [
     },
   },
   {
+    name: "get_benchmarks",
+    title: "Hive Commons benchmarks (per PR)",
+    description:
+      "Per-PR leaderboard from hivecommons.dev/benchmarks (data/index.json, CC-BY-4.0), aggregated like its site: one record = one PR of agent work from a hive's signed evidence bundle. role=author (agent-authored PRs, default) or reviewer (agent reviews; never rank these against authors). Per model or harness: records, merged, merge_rate (merged / PRs opened, 95% Wilson, sufficient when n >= 10), ci_green_first_try, revert_rate_14d, cost_per_merged_usd (sufficient with 30 merged PRs with a cost; cost_coverage, cost_attributed_share), median_hours_to_merge, hives, harnesses. Effort is not split in this index. A different unit from get_model_ranking (runs): a PR that exists vs a run that ends in a merged PR.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        role: { type: "string", enum: ["author", "reviewer"], default: "author", description: "author = agent-authored PRs; reviewer = agent reviews of someone's PR." },
+        group: { type: "string", enum: ["model", "harness"], default: "model", description: "Leaderboard by model or by agent harness." },
+        model: { type: "string", description: "Keep only rows whose key contains this text (case-insensitive)." },
+        limit: LIMIT_SCHEMA,
+      },
+      additionalProperties: false,
+    },
+    outputSchema: BASE_OUTPUT({
+      benchmarks_generated_at: { type: ["string", "null"] },
+      records: { type: "integer" },
+      hives: { type: "integer" },
+      method: {},
+      total: { type: "integer" },
+      rows: { type: "array", items: { type: "object" } },
+    }, ["total", "rows"]),
+    run(s, a) {
+      const mr = requireSection(s, "model_ranking", "model_ranking");
+      const bs = mr.benchmarks;
+      if (!isObj(bs) || !bs.ok) throw new ToolError("benchmarks are not present in this snapshot (index not fetched yet or unavailable)");
+      const R = (bs.roles || {})[a.role] || {};
+      let rows = arr(a.group === "harness" ? R.harnesses : R.models);
+      if (a.model) rows = rows.filter((r) => String(r?.key || "").toLowerCase().includes(String(a.model).toLowerCase()));
+      return {
+        generated_at: s.generated_at ?? null,
+        benchmarks_generated_at: bs.generated_at ?? null,
+        records: bs.records ?? 0,
+        hives: bs.hives ?? 0,
+        method: bs.method ?? null,
+        total: rows.length,
+        rows: rows.slice(0, a.limit),
+      };
+    },
+  },
+  {
     name: "compare_models",
     title: "Compare models",
     description:

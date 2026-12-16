@@ -33,6 +33,10 @@ from typing import Any, Iterable
 
 MIN_RUNS = 20
 MIN_DECIDED_PRS = 10
+# hivecommons/benchmarks METHODOLOGY.md section 4: rates need n >= 10, cost
+# per merged PR needs 30 merged PRs with a cost estimate.
+MIN_N_RATE = 10
+MIN_N_COST = 30
 DEFAULT_INPUT_SHARE = 0.9
 TIER_CUTOFFS = (("A", 0.45), ("B", 0.30), ("C", 0.15))  # on success point estimate; below = D
 
@@ -54,6 +58,8 @@ _SUM_FIELDS = (
     "distinct_contributors",
     "maintainer_edited_prs",
     "maintainer_edit_samples",
+    "first_push_ci_passed",
+    "first_push_ci_samples",
 )
 
 # Hub buckets that are not a model: runs whose model the hub could not
@@ -250,6 +256,9 @@ def aggregate(hub_payloads: dict[str, dict[str, Any]], by_effort: bool = False) 
                     "claim_minutes_weight": 0.0,
                     "review_rounds_weighted": 0.0,
                     "review_rounds_weight": 0.0,
+                    "merge_minutes_weighted": 0.0,
+                    "merge_minutes_weight": 0.0,
+                    "harnesses": {},
                     **{f: 0.0 for f in _SUM_FIELDS},
                 },
             )
@@ -274,6 +283,13 @@ def aggregate(hub_payloads: dict[str, dict[str, Any]], by_effort: bool = False) 
             if rr is not None and _num(r.get("merged_prs")) > 0:
                 g["review_rounds_weighted"] += _num(rr) * _num(r.get("merged_prs"))
                 g["review_rounds_weight"] += _num(r.get("merged_prs"))
+            ttm = r.get("median_pr_to_merge_minutes")
+            if ttm is not None and _num(r.get("pr_to_merge_samples")) > 0:
+                g["merge_minutes_weighted"] += _num(ttm) * _num(r.get("pr_to_merge_samples"))
+                g["merge_minutes_weight"] += _num(r.get("pr_to_merge_samples"))
+            cli = r.get("cli") or (r.get("backends") or [None])[0] or r.get("backend")
+            if cli and (_num(r.get("runs")) or _num(r.get("prs"))):
+                g["harnesses"][str(cli)] = g["harnesses"].get(str(cli), 0) + int(_num(r.get("runs")) or _num(r.get("prs")))
             mins = r.get("median_claim_to_pr_minutes")
             if mins is not None and _num(r.get("prs")) > 0:
                 g["claim_minutes_weighted"] += _num(mins) * _num(r.get("prs"))
@@ -317,6 +333,7 @@ def rank_models(
     combo_aliases: Iterable[str] = (),
     own_usage: dict[str, tuple[float, int]] | None = None,
     merge_fallback: dict[str, tuple[int, int]] | None = None,
+    min_cost_n: int = MIN_N_COST,
 ) -> list[dict[str, Any]]:
     """Rank ``agg``. ``own_usage`` maps a canonical model to (tokens, runs)
     from our own relays' runs; it fills tokens per run where no hub row
@@ -409,10 +426,12 @@ def rank_models(
         # figure wins; the list-price estimate has no cache discount.
         if hub_cpm is not None:
             cost_per_merged, cost_source = hub_cpm, "hub"
+            cost_n = g["hub_cost_merged"]
         elif list_cpm is not None:
             cost_per_merged, cost_source = list_cpm, "list price"
+            cost_n = known * success  # expected merged PRs among runs with usage
         else:
-            cost_per_merged, cost_source = None, None
+            cost_per_merged, cost_source, cost_n = None, None, 0
         pct = lambda v: round(v * 100, 1) if v is not None else None  # noqa: E731
         out.append(
             {
@@ -453,6 +472,14 @@ def rank_models(
                 "merge_rank": None,
                 "avg_review_rounds": round(g["review_rounds_weighted"] / g["review_rounds_weight"], 2) if g["review_rounds_weight"] else None,
                 "revert_rate_14d": pct(g["reverted_14d"] / g["revert_eligible_14d"]) if g["revert_eligible_14d"] else None,
+                "revert_eligible_14d": int(g["revert_eligible_14d"]),
+                "ci_green_first_push": pct(g["first_push_ci_passed"] / g["first_push_ci_samples"]) if g["first_push_ci_samples"] else None,
+                "ci_green_first_push_ci95": (lambda c: [pct(c[0]), pct(c[1])] if c else None)(wilson(g["first_push_ci_passed"], g["first_push_ci_samples"])),
+                "ci_green_first_push_n": int(g["first_push_ci_samples"]),
+                "ci_green_first_push_sufficient": g["first_push_ci_samples"] >= MIN_N_RATE,
+                "revert_sufficient": g["revert_eligible_14d"] >= MIN_N_RATE,
+                "median_pr_to_merge_minutes": round(g["merge_minutes_weighted"] / g["merge_minutes_weight"], 1) if g["merge_minutes_weight"] else None,
+                "harnesses": [{"harness": k, "n": v} for k, v in sorted(g.get("harnesses", {}).items(), key=lambda kv: -kv[1])][:6],
                 "maintainer_edit_rate": pct(g["maintainer_edited_prs"] / g["maintainer_edit_samples"]) if g["maintainer_edit_samples"] else None,
                 "tier": None if insufficient else _tier(success),
                 "median_claim_to_pr_minutes": round(g["claim_minutes_weighted"] / g["claim_minutes_weight"], 1)
@@ -474,6 +501,9 @@ def rank_models(
                 "hub_cost_per_merged_usd": round(hub_cpm, 5) if hub_cpm is not None else None,
                 "list_cost_per_merged_usd": round(list_cpm, 5) if list_cpm is not None else None,
                 "cost_source": cost_source,
+                "cost_merged_n": int(round(cost_n)),
+                "cost_sufficient": cost_per_merged is not None and cost_n >= min_cost_n,
+                "cost_coverage": pct(min(1.0, known / runs)) if runs and known else None,
                 "merged_per_dollar": round(1 / cost_per_merged, 2) if cost_per_merged else None,
                 "rank": None,
                 "tie_with_above": False,
@@ -505,7 +535,7 @@ def rank_models(
     costed = sorted((m for m in ranked if m["cost_per_merged_usd"] is not None), key=lambda m: m["cost_per_merged_usd"])
     for i, m in enumerate(costed, 1):
         m["cost_rank"] = i
-    confident = [m for m in costed if m["confidence"] == "high"]
+    confident = [m for m in costed if m["confidence"] == "high" and m["cost_sufficient"]]
     for m in confident:
         m["pareto"] = not any(
             o is not m
@@ -569,7 +599,8 @@ METHOD = {
     "tokens": "hub-reported usage (only omp runs report tokens); where no hub has any, our own relays' runs of that model (tokens_source)",
     "cost": "tokens per usage-reporting run x blended list price (input share measured from our runs); no cache discount = upper bound",
     "cost_per_merged": "the hub's own cost per merged PR where it reports one (it prices token buckets, cache reads included; cost_source=hub), else cost per run / merged PR per run at list price (cost_source=list price, upper bound)",
-    "pareto": "no other ranked model has both higher-or-equal success and lower-or-equal cost per merged PR",
+    "pareto": "among high-confidence rows whose cost rests on 30+ merged PRs, no other row has both higher-or-equal success and lower-or-equal cost per merged PR",
+    "min_samples": "aligned with hivecommons/benchmarks METHODOLOGY.md: CI-green and revert rates need n >= 10, cost per merged PR needs 30 merged PRs with a cost (else insufficient); coverage = runs that reported usage / runs",
     "unattributed": "hub buckets with no resolvable model (unknown, router-alias-unresolved, combo aliases such as hive-free) are listed but never ranked",
     "unit": "one row per model + reasoning effort (each hub's group_by=model_effort_config view; run configurations of one effort fold together; a hub without the split counts as effort not reported). Effort: minimal, low, medium, high, xhigh, max, default (harness default), unknown (not reported); an effort suffix in the model id (gemini-4-neon-medium) is the effort",
     "merge_rate_source": "hub split rows carry no closed-unmerged count, so a combination's merge rate is its model's over all efforts (merge_rate_source=model); its yield (verified PR / run) is its own. model_rollup keeps the per-model rows the fallback comes from (low, medium, high, xhigh, max, minimal; default = harness default; unknown = not reported). An effort suffix on the model id (gemini-4-neon-medium) is the effort. Ranked on their own with the same rules; efforts[] on each model row summarises them",
