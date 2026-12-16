@@ -2184,10 +2184,14 @@
     const box = document.getElementById("ranking-filters");
     if (!box) return;
     const f = (snap.model_ranking || {}).filters || {};
-    const hubs = f.hubs || [];
-    const hubIx = rankingView.hub ? hubs.findIndex((h) => h.host === rankingView.hub) : -1;
-    if (rankingView.hub && hubIx < 0) rankingView.hub = "";
-    const repos = (f.repos || []).filter((r) => hubIx < 0 || (r.hubs || []).includes(hubIx));
+    const allHubs = f.hubs || [];
+    // Offer only hubs with model runs (an empty hub slot would give an empty ranking), busiest first.
+    const hubRuns = {};
+    for (const m of (snap.model_ranking || {}).models || []) for (const h of m.hub_ranks || []) hubRuns[h.host] = (hubRuns[h.host] || 0) + (h.runs || 0);
+    const hubs = allHubs.filter((h) => hubRuns[h.host] > 0).sort((a, b) => hubRuns[b.host] - hubRuns[a.host]);
+    const hubIx = rankingView.hub ? allHubs.findIndex((h) => h.host === rankingView.hub) : -1;
+    if (rankingView.hub && !hubRuns[rankingView.hub]) rankingView.hub = "";
+    const repos = (f.repos || []).filter((r) => !rankingView.hub || (r.hubs || []).includes(hubIx));
     if (rankingView.repo && !repos.some((r) => r.repo === rankingView.repo)) rankingView.repo = "";
     const mk = (id, label, opts, val, onChange) => {
       const sel = el("select", { id, class: "search-input", style: "min-width:260px;max-width:100%" },
@@ -2197,7 +2201,7 @@
     };
     const rerender = () => { renderModelRanking(state.snapshot); };
     box.replaceChildren(
-      mk("rank-filter-hub", "Hive hub", [["", `All hubs (${hubs.length})`], ...hubs.map((h) => [h.host, h.name && h.name !== h.host ? `${h.name} — ${h.host}` : h.host])], rankingView.hub || "", (v) => { rankingView.hub = v; rerender(); }),
+      mk("rank-filter-hub", "Hive hub", [["", `All hubs with runs (${hubs.length} of ${allHubs.length})`], ...hubs.map((h) => [h.host, `${h.name && h.name !== h.host ? h.name : h.host} · ${hubRuns[h.host].toLocaleString()} runs`])], rankingView.hub || "", (v) => { rankingView.hub = v; rerender(); }),
       mk("rank-filter-repo", "Repository", [["", `All repositories (${repos.length})`], ...repos.map((r) => [r.repo, `${r.repo} · ${r.runs} runs`])], rankingView.repo || "", (v) => { rankingView.repo = v; rerender(); }),
       ...(rankingView.hub || rankingView.repo ? [(() => { const b = el("button", { type: "button", class: "pill pill-muted pill-btn" }, "Clear filters"); b.addEventListener("click", () => { rankingView.hub = ""; rankingView.repo = ""; rerender(); }); return b; })()] : []),
       el("p", { class: "meta-text", style: "flex-basis:100%;margin:0" },
@@ -2362,14 +2366,18 @@
         const bx = { x0: x + dx, x1: x + dx + w, y0: y + dy - 11, y1: y + dy + 4 };
         if (!fits(bx)) continue;
         placed.push(bx);
-        if (Math.abs(dy) > 20) {  // far label: thin leader line back to its point
-          const lxp = dx > 0 ? x + dx - 2 : dx < -w / 2 - 1 ? x + dx + w + 2 : x, lyp = dy > 0 ? y + dy - 11 : y + dy + 3;
-          svg.insertBefore(svgEl("line", { x1: x, y1: y, x2: lxp, y2: lyp, stroke: "var(--text-secondary)", "stroke-width": "1", opacity: "0.6" }), svg.firstChild.nextSibling);
+        // A label away from its point gets a hollow ring with the number (a point is a filled dot)
+        // and a thin line back to its point, so it never reads as a second point.
+        const adjacent = dy === 4 && dx > 0, bcx = x + dx + 7, bcy = y + dy - 4;
+        if (!adjacent) {
+          // Line from the point to the nearest edge of its label box.
+          const ex = Math.min(Math.max(x, bx.x0), bx.x1), ey = Math.min(Math.max(y, bx.y0), bx.y1);
+          const d = Math.hypot(ex - x, ey - y), rr = onF ? 10 : 8.5;
+          if (d > rr + 3) svg.insertBefore(svgEl("line", { x1: x + (ex - x) / d * rr, y1: y + (ey - y) / d * rr, x2: ex, y2: ey,
+            stroke: tp.fg, "stroke-width": "1", opacity: "0.7" }), svg.firstChild.nextSibling);
+          svg.appendChild(svgEl("circle", { cx: bcx, cy: bcy, r: "7", fill: "none", stroke: tp.fg, "stroke-width": "1.5" }));
+          svg.appendChild(svgEl("text", { x: bcx, y: bcy + 3.5, "text-anchor": "middle", fill: tp.fg, "font-size": "9.5", "font-weight": "700", "pointer-events": "none" }, String(i + 1)));
         }
-        // Circled number badge, same as the point, so a label away from its dot still matches it.
-        const adjacent = dy === 4 && dx > 0, bcx = x + dx + 7, bcy = y + dy - 4;  // right beside its dot: the dot is the badge
-        if (!adjacent) svg.appendChild(svgEl("circle", { cx: bcx, cy: bcy, r: "7.5", fill: tp.fg, stroke: onF ? "currentColor" : "none", "stroke-width": "1.5" }));
-        if (!adjacent) svg.appendChild(svgEl("text", { x: bcx, y: bcy + 3.5, "text-anchor": "middle", fill: "#fff", stroke: "rgba(0,0,0,0.85)", "stroke-width": "2.5", "paint-order": "stroke", "font-size": "9.5", "font-weight": "700", "pointer-events": "none" }, String(i + 1)));
         const t = svgEl("text", { x: x + dx + (adjacent ? 0 : 18), y: y + dy, fill: "currentColor", "font-size": "11", "font-weight": onF ? "600" : "400" }, name);
         t.appendChild(svgEl("tspan", { dx: "6", "font-weight": "700", "font-family": "var(--font-mono, monospace)" }, score));
         svg.appendChild(t);
@@ -2406,7 +2414,7 @@
           el("td", { class: "num mono" }, m.speed.verified_prs_per_agent_hour != null ? m.speed.verified_prs_per_agent_hour.toFixed(2) : "—"),
           el("td", { class: "num mono" }, String(m.speed.timed_runs)),
           el("td", { class: "num" }, front.has(m.key || m.model) ? el("span", { class: "pill pill-sky" }, "frontier") : "")))))));
-    box.appendChild(el("p", { class: "meta-text" }, `Accuracy and speed are separate knobs, so neither is folded into the other. Speed = every timed agent-minute, failed runs included, divided by verified PRs, so a model that fails fast does not look fast. Each point is a high-confidence combination with 10+ timed runs and at least one verified PR; colour = tier; each label shows the score (merged PR per run) and tier pill as in the ranking table; number = row in the table below (1 = highest score), repeated in a circle on labels set away from their point; hover a point for its values; ringed in blue = a model our relays declare; dashed line = frontier (no other point is both at least as accurate and at least as fast). Durations come from the hubs' run feed (all contributors) kept in the collector's run history${rankingView.hub || rankingView.repo ? "; with a filter, accuracy is the slice's and speed the slice's" : ""}. For an operator's choice, not an automatic switch.`));
+    box.appendChild(el("p", { class: "meta-text" }, `Accuracy and speed are separate knobs, so neither is folded into the other. Speed = every timed agent-minute, failed runs included, divided by verified PRs, so a model that fails fast does not look fast. Each point is a high-confidence combination with 10+ timed runs and at least one verified PR; colour = tier; each label shows the score (merged PR per run) and tier pill as in the ranking table; number = row in the table below (1 = highest score), repeated in a hollow ring, with a thin line to its point, on labels set away from it; hover a point for its values; ringed in blue = a model our relays declare; dashed line = frontier (no other point is both at least as accurate and at least as fast). Durations come from the hubs' run feed (all contributors) kept in the collector's run history${rankingView.hub || rankingView.repo ? "; with a filter, accuracy is the slice's and speed the slice's" : ""}. For an operator's choice, not an automatic switch.`));
   }
 
   function renderRankingCompare(snap) {
