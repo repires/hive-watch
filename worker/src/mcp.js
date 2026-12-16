@@ -338,13 +338,15 @@ const TOOL_DEFS = [
     name: "get_model_ranking",
     title: "Model ranking",
     description:
-      "Cross-hub ranking of LLM models from every registered Hive hub's public effective-models data (all contributors): runs, verified-PR yield, maintainer merge rate, success_rate = expected merged PR per run with a 95% interval, rank (by the interval's lower bound; tie_with_above marks overlaps), tier A-D, tokens per run, cost per run and per merged PR at list price (upper bound, no cache discount), and whether the model is on the cost/quality Pareto frontier. Every model with runs is ranked (thin samples sink because the rank uses the interval's lower bound); confidence = high/low says how far to trust a row, and include_insufficient=false keeps only high-confidence rows. merge_rank ranks every model with decided PRs by merge rate, including a hive's own agents. Data: each hub's full history (window=all). Unattributed buckets (unknown, router aliases) are never ranked. Models with too few runs are flagged insufficient and hidden unless include_insufficient is true. Each row is one model + reasoning effort combination (model, effort = low/medium/high/xhigh/max/minimal, default or unknown = not reported, key = model@effort, label); merge_rate_source = model marks a merge rate taken from the model over all efforts because the hub split has no closed-PR count (yield, runs, tokens and cost are the combination's own). Filter with model (substring) and effort. Hub data only, independent of the forge (GitHub, GitLab, Forgejo) the hives target.",
+      "Cross-hub ranking of LLM models from every registered Hive hub's public effective-models data (all contributors): runs, verified-PR yield, maintainer merge rate, success_rate = expected merged PR per run with a 95% interval, rank (by the interval's lower bound; tie_with_above marks overlaps), tier A-D, tokens per run, cost per run and per merged PR at list price (upper bound, no cache discount), and whether the model is on the cost/quality Pareto frontier. Every model with runs is ranked (thin samples sink because the rank uses the interval's lower bound); confidence = high/low says how far to trust a row, and include_insufficient=false keeps only high-confidence rows. merge_rank ranks every model with decided PRs by merge rate, including a hive's own agents. Data: each hub's full history (window=all). Unattributed buckets (unknown, router aliases) are never ranked. Models with too few runs are flagged insufficient and hidden unless include_insufficient is true. Each row is one model + reasoning effort combination (model, effort = low/medium/high/xhigh/max/minimal, default or unknown = not reported, key = model@effort, label); merge_rate_source = model marks a merge rate taken from the model over all efforts because the hub split has no closed-PR count (yield, runs, tokens and cost are the combination's own). Filter with model (substring) and effort; hub and repo re-rank within one hive hub or one repository (filters.repos lists repos with run counts). Speed is a separate knob: speed = {timed_runs, minutes_per_verified_pr (all timed agent-minutes, failed runs included, per verified PR), median_minutes_per_run, median_minutes_to_verified_pr, verified_prs_per_agent_hour} from the hubs' run feed, and speed_pareto marks the speed x accuracy frontier. Decision support for an operator's explicit choice: nothing here allows or denies models automatically. Hub data only, independent of the forge (GitHub, GitLab, Forgejo) the hives target.",
     inputSchema: {
       type: "object",
       properties: {
-        sort_by: { type: "string", enum: ["rank", "cost", "success_rate"], default: "rank", description: "rank = best overall first; cost = cheapest per merged PR first (list-price estimate, upper bound); success_rate = highest rate first." },
+        sort_by: { type: "string", enum: ["rank", "cost", "success_rate", "speed", "per_hour"], default: "rank", description: "rank = best overall first; cost = cheapest per merged PR first; success_rate = highest rate first; speed = fewest agent-minutes per verified PR first; per_hour = most verified PRs per agent-hour first." },
         include_insufficient: { type: "boolean", default: false, description: "Include models with too few runs to rank." },
         model: { type: "string", description: "Keep only combinations whose model contains this text (case-insensitive)." },
+        hub: { type: "string", description: "Rank within one hive hub (host, as in list_hubs / filters.hubs): that hub's full history." },
+        repo: { type: "string", description: "Rank within one repository (owner/name as the hub reports it), from the collector's accumulated hub run history: runs and verified PRs per run; merge rate stays the combination's." },
         effort: { type: "string", description: "Keep only this effort (low, medium, high, xhigh, max, minimal, default, unknown)." },
         limit: LIMIT_SCHEMA,
       },
@@ -358,10 +360,12 @@ const TOOL_DEFS = [
       total: { type: "integer" },
       models: { type: "array", items: { type: "object" } },
       unit: { type: ["string", "null"] },
+      filter: {},
+      repos: { type: "array", items: { type: "object" } },
     }, ["total", "models"]),
     run(s, a) {
       const mr = requireSection(s, "model_ranking", "model_ranking");
-      let rows = arr(mr.models);
+      let rows = a.hub || a.repo ? sliceRanking(mr, a.hub || "", a.repo || "") : arr(mr.models);
       if (a.effort) rows = rows.filter((m) => String(m?.effort || "") === String(a.effort).toLowerCase());
       if (a.model) rows = rows.filter((m) => String(m?.model || "").toLowerCase().includes(String(a.model).toLowerCase()));
       const total = rows.length;
@@ -370,11 +374,15 @@ const TOOL_DEFS = [
         rank: nullsLast((x, y) => x - y),
         cost: nullsLast((x, y) => x - y),
         success_rate: nullsLast((x, y) => y - x),
+        speed: nullsLast((x, y) => x - y),
+        per_hour: nullsLast((x, y) => y - x),
       }[a.sort_by];
       const keyOf = {
         rank: (m) => m?.rank,
         cost: (m) => m?.cost_per_merged_usd ?? m?.cost_per_verified_usd,
         success_rate: (m) => m?.success_rate,
+        speed: (m) => m?.speed?.minutes_per_verified_pr,
+        per_hour: (m) => m?.speed?.verified_prs_per_agent_hour,
       }[a.sort_by];
       rows = [...rows].sort((x, y) => cmp(keyOf(x), keyOf(y)));
       return {
@@ -386,6 +394,8 @@ const TOOL_DEFS = [
         total,
         models: rows.slice(0, a.limit),
         unit: mr.unit ?? null,
+        filter: a.hub || a.repo ? { hub: a.hub || null, repo: a.repo || null, repo_since: mr.filters?.repo_since ?? null } : null,
+        repos: a.repo || a.hub ? undefined : arr(mr.filters?.repos).slice(0, 30),
       };
     },
   },
@@ -665,6 +675,52 @@ const TOOL_DEFS = [
     },
   },
 ];
+
+// Same slice recompute as the dashboard's ranking filters (static/app.js
+// rankingRows): runs and verified PRs from the hub's or repo's slice, the
+// slice's own merge rate only for a hub that counts closed PRs.
+function wilsonCi(k, n) {
+  if (!n) return null;
+  const z = 1.96, p = k / n, d = 1 + (z * z) / n;
+  const c = p + (z * z) / (2 * n), h = z * Math.sqrt((p * (1 - p) + (z * z) / (4 * n)) / n);
+  return [Math.max(0, (c - h) / d), Math.min(1, (c + h) / d)];
+}
+function sliceRanking(mr, hub, repo) {
+  const hubs = arr(mr?.filters?.hubs).map((h) => h?.host);
+  const hubIx = hub ? hubs.indexOf(hub) : -1;
+  const pc = (v) => (v == null ? null : Math.round(v * 1000) / 10);
+  const out = [];
+  for (const m of arr(mr.models)) {
+    if (!isObj(m) || m.unattributed) continue;
+    let runs = 0, ver = 0, merged = null, closed = null, own = false;
+    if (repo) {
+      for (const rc of arr(m.repo_counts)) {
+        if (!Array.isArray(rc) || rc[0] !== repo || (hub && rc[1] !== hubIx)) continue;
+        runs += rc[2] || 0; ver += rc[3] || 0;
+      }
+    } else {
+      const h = arr(m.hub_ranks).find((x) => x?.host === hub);
+      if (!h) continue;
+      runs = h.runs || 0; ver = h.verified || 0;
+      if (h.closed_reported && (h.merged_prs || 0) + (h.closed || 0) > 0) { merged = h.merged_prs; closed = h.closed; own = true; }
+    }
+    if (!runs) continue;
+    const yCi = wilsonCi(ver, runs);
+    const mrate = own ? merged / (merged + closed) : m.merge_rate != null ? m.merge_rate / 100 : null;
+    const mCi = own ? wilsonCi(merged, merged + closed) : Array.isArray(m.merge_ci95) ? [m.merge_ci95[0] / 100, m.merge_ci95[1] / 100] : mrate != null ? [mrate, mrate] : null;
+    const y = ver / runs;
+    const succ = y === 0 ? 0 : mrate != null ? y * mrate : null;
+    const ci = yCi && mCi ? [yCi[0] * mCi[0], yCi[1] * mCi[1]] : null;
+    out.push({ model: m.model, effort: m.effort, key: m.key, label: m.label, runs, verified_prs: ver,
+      yield_rate: pc(y), merge_rate: pc(mrate), merge_rate_source: own ? "slice" : "combination",
+      success_rate: pc(succ), ci95: ci ? ci.map(pc) : null, score: ci ? ci[0] : null,
+      confidence: runs >= 20 && succ != null ? "high" : "low", insufficient: !(runs >= 20 && succ != null),
+      cost_per_merged_usd: m.cost_per_merged_usd ?? null, cost_note: "combination-wide, not recomputed", speed: m.speed ?? null, speed_note: "combination-wide, not recomputed" });
+  }
+  out.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || b.runs - a.runs);
+  out.forEach((m, i) => { m.rank = m.score != null ? i + 1 : null; });
+  return out;
+}
 
 const TOOLS_BY_NAME = new Map(TOOL_DEFS.map((t) => [t.name, t]));
 

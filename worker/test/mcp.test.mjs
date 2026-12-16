@@ -103,11 +103,12 @@ function fixture({ withRanking = true } = {}) {
       windows: ["7d", "30d", "all"],
       hubs: [{ host: "hub-a.example", name: "Hub A", ok: true, runs: 20, models: 2 }],
       models: [
-        { model: "9router/alpha-large", effort: "a", provider: "p", rank: 2, success_rate: 30, cost_per_verified_usd: 0.5, insufficient: false, tier: "B", pareto: true },
-        { model: "9router/beta-small", effort: "b", provider: "p", rank: 1, success_rate: 40, cost_per_verified_usd: null, insufficient: false, tier: "A", pareto: false },
+        { model: "9router/alpha-large", effort: "a", speed: { median_minutes_per_run: 30, verified_prs_per_agent_hour: 0.5, minutes_per_verified_pr: 120 }, merge_rate: 50, merge_ci95: [40, 60], hub_ranks: [{ host: "hub-a.example", runs: 30, verified: 30, merged_prs: 9, closed: 1, closed_reported: true }], repo_counts: [["o/r", 0, 25, 5], ["o/x", 1, 5, 5]], provider: "p", rank: 2, success_rate: 30, cost_per_verified_usd: 0.5, insufficient: false, tier: "B", pareto: true },
+        { model: "9router/beta-small", effort: "b", speed: { median_minutes_per_run: 12, verified_prs_per_agent_hour: 0.2, minutes_per_verified_pr: 300 }, merge_rate: 100, merge_ci95: [90, 100], hub_ranks: [{ host: "hub-b.example", runs: 5, verified: 1, merged_prs: 1, closed: 0, closed_reported: false }], repo_counts: [["o/r", 1, 5, 4]], provider: "p", rank: 1, success_rate: 40, cost_per_verified_usd: null, insufficient: false, tier: "A", pareto: false },
         { model: "9router/gamma-tiny", provider: "p", rank: null, success_rate: null, cost_per_verified_usd: 0.1, insufficient: true, tier: "unranked", pareto: false },
       ],
       unit: "model+effort",
+      filters: { hubs: [{ host: "hub-a.example" }, { host: "hub-b.example" }], repos: [{ repo: "o/r", runs: 30 }], repo_since: "2026-12-01T00:00:00Z" },
       benchmarks: { ok: true, generated_at: "2026-12-16T00:00:00Z", records: 100, hives: 3, method: { unit: "pr" },
         roles: { author: { models: [{ key: "claude-x", records: 60 }, { key: "glm-5", records: 30 }], harnesses: [{ key: "copilot", records: 70 }] },
                  reviewer: { models: [{ key: "claude-x", records: 40 }], harnesses: [] } } },
@@ -494,6 +495,25 @@ describe("tools", () => {
     s = (await tool("get_model_ranking", { model: "ALPHA" })).structuredContent;
     assert.deepEqual(s.models.map((m) => m.model), ["9router/alpha-large"]);
     assert.equal(s.unit, "model+effort");
+  });
+
+  test("get_model_ranking speed sorts", async () => {
+    // speed = agent-minutes per verified PR: beta runs are shorter but fail more, so alpha is faster per PR
+    let s = (await tool("get_model_ranking", { sort_by: "speed" })).structuredContent;
+    assert.deepEqual(s.models.map((m) => m.model), ["9router/alpha-large", "9router/beta-small"]);
+    s = (await tool("get_model_ranking", { sort_by: "per_hour" })).structuredContent;
+    assert.deepEqual(s.models.map((m) => m.model), ["9router/alpha-large", "9router/beta-small"]);
+  });
+
+  test("get_model_ranking hub and repo slices", async () => {
+    let s = (await tool("get_model_ranking", { hub: "hub-a.example", include_insufficient: true })).structuredContent;
+    assert.deepEqual(s.models.map((m) => [m.model, m.runs, m.merge_rate, m.merge_rate_source]), [["9router/alpha-large", 30, 90, "slice"]]);
+    s = (await tool("get_model_ranking", { repo: "o/r", include_insufficient: true })).structuredContent;
+    assert.deepEqual(s.models.map((m) => [m.model, m.runs, m.verified_prs]), [["9router/beta-small", 5, 4], ["9router/alpha-large", 25, 5]]);  // 4/5 beats 5/25 on the lower bound
+    assert.equal(s.models[0].merge_rate_source, "combination");
+    assert.equal(s.filter.repo, "o/r");
+    s = (await tool("get_model_ranking", { repo: "o/r", hub: "hub-b.example", include_insufficient: true })).structuredContent;
+    assert.deepEqual(s.models.map((m) => m.model), ["9router/beta-small"]);
   });
 
   test("get_benchmarks roles, groups and filter", async () => {

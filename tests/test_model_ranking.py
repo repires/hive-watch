@@ -271,6 +271,19 @@ class TestEffort(unittest.TestCase):
         self.assertEqual(mr.own_usage_by_model(runs, by_effort=True), {"nemo-3@high": (100.0, 1)})
 
 
+class TestSpeedFrontier(unittest.TestCase):
+    def test_frontier_needs_both_knobs(self):
+        sp = lambda t, n=20: {"timed_runs": n, "minutes_per_verified_pr": t}  # noqa: E731
+        rows = [{"confidence": "high", "success_rate": 70, "speed": sp(30)},   # most accurate
+                {"confidence": "high", "success_rate": 50, "speed": sp(10)},   # fastest
+                {"confidence": "high", "success_rate": 40, "speed": sp(40)},   # dominated
+                {"confidence": "low", "success_rate": 90, "speed": sp(5)},     # low confidence
+                {"confidence": "high", "success_rate": 95, "speed": sp(1, n=3)}]  # too few timed runs
+        rows.append({"confidence": "high", "success_rate": 0, "speed": {"timed_runs": 99, "minutes_per_verified_pr": None}})  # fails fast
+        mr.speed_frontier(rows)
+        self.assertEqual([r["speed_pareto"] for r in rows], [True, True, False, False, False, False])
+
+
 class TestForgeAgnostic(unittest.TestCase):
     def test_hive_username_independent_of_github(self):
         import os

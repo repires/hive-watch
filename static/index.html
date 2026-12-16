@@ -371,8 +371,9 @@
             <h2 id="h-ranking-summary">Model Ranking — every registered hub, every contributor</h2>
             <span class="count-badge" id="ranking-badge">—</span>
           </div>
-          <span class="meta-text" id="ranking-summary-meta"></span>
+          <span class="meta-text" id="ranking-summary-meta">Decision support for operators: nothing here allows, denies or switches models automatically.</span>
         </div>
+        <div id="ranking-filters" role="group" aria-label="Filter the ranking" style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px"></div>
         <div class="concurrency-metrics" id="ranking-tiles" role="group" aria-label="Ranking headline figures"></div>
       </section>
       <section class="card" aria-labelledby="h-ranking-chart">
@@ -383,6 +384,13 @@
           <span class="meta-text">ranked models · bars overlapping = tie within noise · the table below has the same data</span>
         </div>
         <div id="ranking-chart"></div>
+      </section>
+      <section class="card" aria-labelledby="h-ranking-speed">
+        <div class="card-header">
+          <div class="card-title-group"><h2 id="h-ranking-speed">Speed × accuracy</h2></div>
+          <span class="meta-text">the two knobs: up = more merged PRs per run, left = faster runs · frontier = best trade-offs</span>
+        </div>
+        <div id="ranking-speed"></div>
       </section>
       <div id="ranking-table-slot"></div>
       <section class="card" aria-labelledby="h-ranking-compare">

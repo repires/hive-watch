@@ -2112,6 +2112,101 @@
   }
 
   const rlabel = (m) => m.label || m.model;
+
+  // ---- ranking filters (hive hub, repository) ----------------------------
+  function wilsonCi(k, n) {
+    if (!n) return null;
+    const z = 1.96, p = k / n, d = 1 + (z * z) / n;
+    const c = p + (z * z) / (2 * n), h = z * Math.sqrt((p * (1 - p) + (z * z) / (4 * n)) / n);
+    return [Math.max(0, (c - h) / d), Math.min(1, (c + h) / d)];
+  }
+  const TIER_CUTS = [["A", 0.45], ["B", 0.30], ["C", 0.15]];
+  // Rows for the current hub/repo filter. Without a filter: the collector's
+  // ranking as-is. With one: runs and verified PRs come from the filtered
+  // slice; the merge rate is the slice's own only for a hub that reports
+  // closed PRs, otherwise the combination's; cost and Pareto are not
+  // recomputed (cost needs the full sample).
+  function rankingRows(snap) {
+    const mr = snap.model_ranking || {};
+    const all = mr.models || [];
+    const hub = rankingView.hub || "", repo = rankingView.repo || "";
+    if (!hub && !repo) return all;
+    const hubs = ((mr.filters || {}).hubs || []).map((h) => h.host);
+    const hubIx = hub ? hubs.indexOf(hub) : -1;
+    const out = [];
+    for (const m of all) {
+      if (m.unattributed) continue;
+      let runs = 0, ver = 0, merged = null, closed = null, ownMerge = false, hubsSeen = new Set();
+      let tHours = 0, tVer = 0, tRuns = 0;
+      for (const [r, hi, , , tn, hrs, vt] of m.repo_counts || []) {
+        if ((repo && r !== repo) || (hub && hi !== hubIx)) continue;
+        tRuns += tn || 0; tHours += hrs || 0; tVer += vt || 0;
+      }
+      if (repo) {
+        for (const [r, hi, n, v] of m.repo_counts || []) {
+          if (r !== repo || (hub && hi !== hubIx)) continue;
+          runs += n; ver += v; hubsSeen.add(hi);
+        }
+      } else {
+        const h = (m.hub_ranks || []).find((x) => x.host === hub);
+        if (!h) continue;
+        runs = h.runs || 0; ver = h.verified || 0;
+        if (h.closed_reported && (h.merged_prs || 0) + (h.closed || 0) > 0) { merged = h.merged_prs; closed = h.closed; ownMerge = true; }
+      }
+      if (!runs) continue;
+      const yCi = wilsonCi(ver, runs);
+      let mrate, mCi;
+      if (ownMerge) { mrate = merged / (merged + closed); mCi = wilsonCi(merged, merged + closed); }
+      else { mrate = m.merge_rate != null ? m.merge_rate / 100 : null; mCi = m.merge_ci95 ? [m.merge_ci95[0] / 100, m.merge_ci95[1] / 100] : (mrate != null ? [mrate, mrate] : null); }
+      const y = ver / runs;
+      const succ = y === 0 ? 0 : mrate != null ? y * mrate : null;
+      const ci = yCi && mCi ? [yCi[0] * mCi[0], yCi[1] * mCi[1]] : null;
+      const decided = ownMerge ? merged + closed : (m.merged_prs || 0) + (m.closed_unmerged || 0);
+      const high = runs >= 20 && succ != null && (decided >= 10 || (ci && ci[1] < 0.15));
+      const tier = !high || succ == null ? null : (TIER_CUTS.find(([, c]) => succ >= c) || ["D"])[0];
+      const pc = (v) => (v == null ? null : Math.round(v * 1000) / 10);
+      out.push({ ...m, runs, verified_prs: ver, yield_rate: pc(y), yield_ci95: yCi ? yCi.map(pc) : null,
+        merge_rate: pc(mrate), merge_ci95: mCi ? mCi.map(pc) : null, merge_rate_source: ownMerge ? "row" : (m.merge_rate_source === "model" ? "model" : "combination"),
+        merged_prs: ownMerge ? merged : m.merged_prs, closed_unmerged: ownMerge ? closed : m.closed_unmerged,
+        success_rate: pc(succ), ci95: ci ? ci.map(pc) : null, score: ci ? ci[0] : null, confidence: high ? "high" : "low", insufficient: !high, tier,
+        pareto: false, merge_rank: null, filtered: true, hubs: hub ? 1 : hubsSeen.size,
+        speed: m.speed ? { ...m.speed, timed_runs: tRuns, agent_hours: Math.round(tHours * 100) / 100, verified_prs_per_agent_hour: tHours > 0 ? Math.round((tVer / tHours) * 1000) / 1000 : null, minutes_per_verified_pr: tVer ? Math.round((60 * tHours / tVer) * 10) / 10 : null } : null,
+        speed_pareto: false });
+    }
+    const ranked = out.filter((m) => m.score != null).sort((a, b) => b.score - a.score || (b.success_rate || 0) - (a.success_rate || 0) || b.runs - a.runs);
+    let prev = null;
+    ranked.forEach((m, i) => { m.rank = i + 1; m.tie_with_above = !!(prev && prev.ci95 && m.ci95 && m.ci95[1] >= prev.ci95[0]); prev = m; });
+    const rest = out.filter((m) => m.score == null).map((m) => ({ ...m, rank: null }));
+    return [...ranked, ...rest];
+  }
+
+  function renderRankingFilters(snap) {
+    const box = document.getElementById("ranking-filters");
+    if (!box) return;
+    const f = (snap.model_ranking || {}).filters || {};
+    const hubs = f.hubs || [];
+    const hubIx = rankingView.hub ? hubs.findIndex((h) => h.host === rankingView.hub) : -1;
+    if (rankingView.hub && hubIx < 0) rankingView.hub = "";
+    const repos = (f.repos || []).filter((r) => hubIx < 0 || (r.hubs || []).includes(hubIx));
+    if (rankingView.repo && !repos.some((r) => r.repo === rankingView.repo)) rankingView.repo = "";
+    const mk = (id, label, opts, val, onChange) => {
+      const sel = el("select", { id, class: "search-input", style: "min-width:260px;max-width:100%" },
+        ...opts.map(([v, t]) => { const o = el("option", { value: v }, t); if (v === val) o.selected = true; return o; }));
+      sel.addEventListener("change", () => onChange(sel.value));
+      return el("label", { for: id, class: "meta-text", style: "display:flex;flex-direction:column;gap:4px" }, label, sel);
+    };
+    const rerender = () => { renderModelRanking(state.snapshot); };
+    box.replaceChildren(
+      mk("rank-filter-hub", "Hive hub", [["", `All hubs (${hubs.length})`], ...hubs.map((h) => [h.host, h.name && h.name !== h.host ? `${h.name} — ${h.host}` : h.host])], rankingView.hub || "", (v) => { rankingView.hub = v; rerender(); }),
+      mk("rank-filter-repo", "Repository", [["", `All repositories (${repos.length})`], ...repos.map((r) => [r.repo, `${r.repo} · ${r.runs} runs`])], rankingView.repo || "", (v) => { rankingView.repo = v; rerender(); }),
+      ...(rankingView.hub || rankingView.repo ? [(() => { const b = el("button", { type: "button", class: "pill pill-muted pill-btn" }, "Clear filters"); b.addEventListener("click", () => { rankingView.hub = ""; rankingView.repo = ""; rerender(); }); return b; })()] : []),
+      el("p", { class: "meta-text", style: "flex-basis:100%;margin:0" },
+        rankingView.repo
+          ? `Repository view: runs and verified PRs per run from the hubs' run history (${(f.repo_runs || 0).toLocaleString()} runs since ${String(f.repo_since || "—").slice(0, 10)}, growing as the collector keeps every run it sees). The run feed has no merge outcome, so the merge rate is the combination's own across all repos; cost and the Pareto frontier are not recomputed.`
+          : rankingView.hub
+            ? "Hub view: runs, verified PRs and (where the hub counts closed PRs) the merge rate are that hub's full history; otherwise the merge rate is the combination's across hubs. Cost and the Pareto frontier are not recomputed."
+            : ""));
+  }
   // One tier colour scheme for the ranking table pills and the chart.
   const TIER_PILL = { A: "pill-green", B: "pill-sky", C: "pill-amber", D: "pill-red" };
   const TIER_VARS = { A: ["var(--green-bg)", "var(--green)"], B: ["var(--sky-bg)", "var(--sky)"], C: ["var(--amber-bg)", "var(--amber)"], D: ["var(--red-bg)", "var(--red-pill-text)"] };
@@ -2134,7 +2229,8 @@
       tiles.appendChild(el("p", { class: "meta-text" }, "Ranking not collected yet (first refresh runs in the background, every 15 min)."));
       return;
     }
-    const models = mr.models || [];
+    renderRankingFilters(snap);
+    const models = rankingRows(snap);
     const ranked = models.filter((m) => m.rank);
     const ours = ourModels(snap);
     $("ranking-badge").textContent = `${ranked.length} ranked / ${models.length} model + effort combinations`;
@@ -2212,11 +2308,77 @@
   const rkCi = (c) => (c ? `${c[0]}–${c[1]}%` : "—");
   const rkUsd = (v) => (v === null || v === undefined ? "—" : v >= 1 ? `$${v.toFixed(2)}` : v >= 0.01 ? `$${v.toFixed(3)}` : `$${v.toFixed(4)}`);
 
+  function renderRankingSpeed(snap) {
+    const box = document.getElementById("ranking-speed");
+    if (!box) return;
+    box.replaceChildren();
+    const rows = rankingRows(snap).filter((m) => m.confidence === "high" && m.success_rate != null && (m.speed || {}).minutes_per_verified_pr != null && (m.speed.timed_runs || 0) >= 10);
+    if (!rows.length) { box.appendChild(el("p", { class: "meta-text" }, "No high-confidence combination has 10+ timed runs and a verified PR in the run history yet (it grows every 15 min).")); return; }
+    const front = new Set(rankingRows(snap).filter((m) => m.speed_pareto).map((m) => m.key || m.model));
+    const W = 900, H = 380, pl = 56, pr = 24, pt = 16, pb = 44;
+    const mins = rows.map((m) => Math.max(1, m.speed.minutes_per_verified_pr));
+    const lo = Math.max(1, Math.floor(Math.min(...mins) / 2)), hi = Math.max(lo * 4, Math.ceil(Math.max(...mins) * 1.3));
+    const lx = (v) => pl + (Math.log(Math.max(lo, v)) - Math.log(lo)) / (Math.log(hi) - Math.log(lo)) * (W - pl - pr);
+    const ly = (v) => pt + (1 - v / 100) * (H - pt - pb);
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: String(W), height: String(H), class: "ranking-forest", "aria-hidden": "true" });
+    for (const g of [0, 15, 30, 45, 60, 80, 100]) {
+      svg.appendChild(svgEl("line", { x1: pl, x2: W - pr, y1: ly(g), y2: ly(g), stroke: "var(--border)", "stroke-dasharray": [15, 30, 45].includes(g) ? "4 3" : "" }));
+      svg.appendChild(svgEl("text", { x: pl - 6, y: ly(g) + 4, "text-anchor": "end", fill: "var(--text-secondary)", "font-size": "11" }, `${g}%`));
+    }
+    for (const t of [1, 2, 5, 10, 20, 30, 60, 120, 240, 480].filter((t) => t >= lo && t <= hi)) {
+      svg.appendChild(svgEl("line", { x1: lx(t), x2: lx(t), y1: pt, y2: H - pb, stroke: "var(--border)" }));
+      svg.appendChild(svgEl("text", { x: lx(t), y: H - pb + 16, "text-anchor": "middle", fill: "var(--text-secondary)", "font-size": "11" }, `${t}m`));
+    }
+    svg.appendChild(svgEl("text", { x: (W + pl) / 2, y: H - 6, "text-anchor": "middle", fill: "var(--text-secondary)", "font-size": "11" }, "agent-minutes per verified PR, failed runs included (log scale) — faster to the left"));
+    const fpts = rows.filter((m) => front.has(m.key || m.model)).sort((a, b) => a.speed.minutes_per_verified_pr - b.speed.minutes_per_verified_pr);
+    if (fpts.length > 1) svg.appendChild(svgEl("polyline", { points: fpts.map((m) => `${lx(m.speed.minutes_per_verified_pr)},${ly(m.success_rate)}`).join(" "), fill: "none", stroke: "var(--sky)", "stroke-width": "2", "stroke-dasharray": "5 3" }));
+    const ours = ourModels(snap);
+    // Number every point by accuracy (1 = most merged PRs per run); the table below lists them all.
+    const pts = [...rows].sort((p, q) => q.success_rate - p.success_rate || p.speed.minutes_per_verified_pr - q.speed.minutes_per_verified_pr);
+    const placed = [];
+    const fits = (bx) => bx.x0 >= pl && bx.x1 <= W - pr && bx.y0 >= pt - 2 && bx.y1 <= H - pb && !placed.some((o) => bx.x0 < o.x1 && bx.x1 > o.x0 && bx.y0 < o.y1 && bx.y1 > o.y0);
+    pts.forEach((m, i) => {
+      const tp = tierPillStyle(m), x = lx(m.speed.minutes_per_verified_pr), y = ly(m.success_rate), onF = front.has(m.key || m.model);
+      const r = onF ? 10 : 8.5;
+      placed.push({ x0: x - r, x1: x + r, y0: y - r, y1: y + r });
+      const c = svgEl("circle", { cx: x, cy: y, r: String(r), fill: tp.fg, stroke: ours.has(m.model) ? "var(--sky)" : onF ? "currentColor" : "none", "stroke-width": "2" });
+      c.appendChild(svgEl("title", {}, `${i + 1}. ${rlabel(m)}: ${m.success_rate}% merged PR per run, ${Math.round(m.speed.minutes_per_verified_pr)} agent-min per verified PR`));
+      svg.appendChild(c);
+      svg.appendChild(svgEl("text", { x, y: y + 4, "text-anchor": "middle", fill: "#fff", stroke: "rgba(0,0,0,0.85)", "stroke-width": "2.5", "paint-order": "stroke", "font-size": "10", "font-weight": "700", "pointer-events": "none" }, String(i + 1)));
+    });
+    pts.forEach((m, i) => {
+      const x = lx(m.speed.minutes_per_verified_pr), y = ly(m.success_rate), onF = front.has(m.key || m.model);
+      const name = `${i + 1} ` + (rlabel(m).length > 30 ? rlabel(m).slice(0, 29) + "…" : rlabel(m));
+      const w = name.length * 6.3, gap = (onF ? 10 : 8.5) + 4;
+      for (const [dx, dy] of [[gap, 4], [-gap - w, 4], [gap, -10], [gap, 18], [-gap - w, -10], [-gap - w, 18], [gap, -24], [gap, 32]]) {
+        const bx = { x0: x + dx, x1: x + dx + w, y0: y + dy - 10, y1: y + dy + 2 };
+        if (!fits(bx)) continue;
+        placed.push(bx);
+        svg.appendChild(svgEl("text", { x: x + dx, y: y + dy, fill: "currentColor", "font-size": "11", "font-weight": onF ? "600" : "400" }, name));
+        break;
+      }
+    });
+    const summary = "Speed versus accuracy. Frontier: " + fpts.map((m) => `${rlabel(m)} ${m.success_rate}% at ${Math.round(m.speed.minutes_per_verified_pr)} agent-minutes per verified PR`).join("; ");
+    box.appendChild(el("div", { class: "ranking-forest-wrap", tabindex: "0", role: "region", "aria-label": "Speed and accuracy chart (scrolls sideways on small screens)" }, el("div", { role: "img", "aria-label": summary }, svg)));
+    box.appendChild(el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Speed and accuracy points" },
+      el("table", { class: "data-table" },
+        el("thead", {}, el("tr", {}, ...["#", "Combination", "Merged PR / run", "Agent-min / verified PR", "Median min / run", "Verified PR / agent-h", "Timed runs", "Frontier"].map((h, i) => el("th", { scope: "col", class: i > 1 ? "num" : "" }, h)))),
+        el("tbody", {}, ...pts.map((m, i) => el("tr", {},
+          el("td", { class: "mono" }, el("span", { class: `pill mono ${TIER_PILL[m.tier] || ""}` }, String(i + 1))),
+          el("td", { class: "mono" }, rlabel(m)), el("td", { class: "num mono" }, `${m.success_rate}%`),
+          el("td", { class: "num mono" }, String(Math.round(m.speed.minutes_per_verified_pr))),
+          el("td", { class: "num mono" }, String(Math.round(m.speed.median_minutes_per_run))),
+          el("td", { class: "num mono" }, m.speed.verified_prs_per_agent_hour != null ? m.speed.verified_prs_per_agent_hour.toFixed(2) : "—"),
+          el("td", { class: "num mono" }, String(m.speed.timed_runs)),
+          el("td", { class: "num" }, front.has(m.key || m.model) ? el("span", { class: "pill pill-sky" }, "frontier") : "")))))));
+    box.appendChild(el("p", { class: "meta-text" }, `Accuracy and speed are separate knobs, so neither is folded into the other. Speed = every timed agent-minute, failed runs included, divided by verified PRs, so a model that fails fast does not look fast. Each point is a high-confidence combination with 10+ timed runs and at least one verified PR; colour = tier, number = row in the table below (1 = most accurate), hover a point for its values; ringed in blue = a model our relays declare; dashed line = frontier (no other point is both at least as accurate and at least as fast). Durations come from the hubs' run feed (all contributors) kept in the collector's run history${rankingView.hub || rankingView.repo ? "; with a filter, accuracy is the slice's and speed the slice's" : ""}. For an operator's choice, not an automatic switch.`));
+  }
+
   function renderRankingCompare(snap) {
     const box = document.getElementById("ranking-compare");
     if (!box) return;
     const mr = snap.model_ranking || {};
-    const rows = (mr.models || []).filter((m) => !m.unattributed && m.runs > 0);
+    const rows = rankingRows(snap).filter((m) => !m.unattributed && m.runs > 0);
     box.replaceChildren();
     if (rows.length < 2) { box.appendChild(el("p", { class: "meta-text" }, "Needs at least two ranked combinations.")); return; }
     const byKey = new Map(rows.map((m) => [m.key || m.model, m]));
@@ -2256,6 +2418,9 @@
       ["Maintainer edited", (m) => rkPct(m.maintainer_edit_rate)],
       ["Median claim → PR", (m) => (m.median_claim_to_pr_minutes != null ? `${m.median_claim_to_pr_minutes} min` : "—")],
       ["Median PR → merge", (m) => (m.median_pr_to_merge_minutes != null ? `${Math.round(m.median_pr_to_merge_minutes)} min` : "—")],
+      ["Agent-minutes / verified PR", (m) => ((m.speed || {}).minutes_per_verified_pr != null ? String(Math.round(m.speed.minutes_per_verified_pr)) : "—")],
+      ["Median minutes / run", (m) => ((m.speed || {}).median_minutes_per_run != null ? `${Math.round(m.speed.median_minutes_per_run)} (${m.speed.timed_runs} timed)` : "—")],
+      ["Verified PR / agent-hour", (m) => ((m.speed || {}).verified_prs_per_agent_hour != null ? m.speed.verified_prs_per_agent_hour.toFixed(2) : "—")],
       ["Tokens / run", (m) => (m.tokens_per_run != null ? m.tokens_per_run.toLocaleString() : "—")],
       ["$ / merged PR", (m) => (m.cost_per_merged_usd != null ? `${rkUsd(m.cost_per_merged_usd)} (${m.cost_source})` : "—")],
       ["Harnesses", (m) => (m.harnesses || []).map((h) => `${h.harness} ${h.n}`).join(", ") || "—"],
@@ -2354,7 +2519,7 @@
             el("h2", { id: "h-ranking" }, "Ranking table"),
             el("span", { class: "meta-text", id: "ranking-meta" }, "")),
           el("div", { class: "card-actions", role: "group", "aria-label": "Sort ranking", style: "display:flex;gap:8px;flex-wrap:wrap;align-items:center" },
-            sortBtn("rank", "Most effective"), sortBtn("merge", "Best PR quality"), sortBtn("cost", "Most cost-effective"),
+            sortBtn("rank", "Most effective"), sortBtn("merge", "Best PR quality"), sortBtn("cost", "Most cost-effective"), sortBtn("fast", "Fastest"), sortBtn("perhour", "Most PRs / hour"),
             el("label", { for: "ranking-all", class: "meta-text" }, allBox, " high confidence only"))),
         el("div", { id: "ranking-body" }));
       slot.appendChild(card);
@@ -2374,21 +2539,34 @@
     const pct = (v) => (v === null || v === undefined ? "—" : `${v}%`);
     const ci = (c) => (c ? `${c[0]}–${c[1]}%` : "—");
     const kfmt = (n) => (n === null || n === undefined ? "—" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
-    let rows = (mr.models || []).slice();
+    let rows = rankingRows(snap).slice();
     if (rankingView.highOnly) rows = rows.filter((m) => m.confidence === "high");
     const nil = (v) => v === null || v === undefined;
     if (rankingView.sort === "cost") {
       rows.sort((a, b) => (a.cost_per_merged_usd ?? Infinity) - (b.cost_per_merged_usd ?? Infinity) || (a.rank ?? 1e9) - (b.rank ?? 1e9));
+    } else if (rankingView.sort === "fast") {
+      rows.sort((a, b) => ((a.speed || {}).minutes_per_verified_pr ?? Infinity) - ((b.speed || {}).minutes_per_verified_pr ?? Infinity) || (a.rank ?? 1e9) - (b.rank ?? 1e9));
+    } else if (rankingView.sort === "perhour") {
+      rows.sort((a, b) => ((b.speed || {}).verified_prs_per_agent_hour ?? -1) - ((a.speed || {}).verified_prs_per_agent_hour ?? -1) || (a.rank ?? 1e9) - (b.rank ?? 1e9));
     } else if (rankingView.sort === "merge") {
       rows.sort((a, b) => (a.merge_rank ?? 1e9) - (b.merge_rank ?? 1e9) || (a.rank ?? 1e9) - (b.rank ?? 1e9));
     }
-    const counts = (mr.models || []).reduce((acc, m) => { acc[m.confidence || "low"] = (acc[m.confidence || "low"] || 0) + 1; return acc; }, {});
-    body.appendChild(el("p", { class: "meta-text" }, `${(mr.models || []).length} model + effort combinations: ${counts.high || 0} high confidence, ${counts.low || 0} low, ${counts.unattributed || 0} unattributed buckets${counts.none ? `, ${counts.none} without data` : ""}. Every model with runs gets a rank; thin samples sink because the rank uses the interval's lower bound.`));
+    const counts = rankingRows(snap).reduce((acc, m) => { acc[m.confidence || "low"] = (acc[m.confidence || "low"] || 0) + 1; return acc; }, {});
+    body.appendChild(el("p", { class: "meta-text" }, `${rankingRows(snap).length} model + effort combinations${rankingView.hub || rankingView.repo ? " (filtered)" : ""}: ${counts.high || 0} high confidence, ${counts.low || 0} low, ${counts.unattributed || 0} unattributed buckets${counts.none ? `, ${counts.none} without data` : ""}. Every model with runs gets a rank; thin samples sink because the rank uses the interval's lower bound.`));
     if (!rows.length) { body.appendChild(el("p", { class: "meta-text" }, "No model has enough runs yet.")); return; }
     const tierPill = (m) => m.unattributed ? el("span", { class: "pill pill-muted" }, "unattributed")
       : m.confidence !== "high" ? el("span", { class: "pill pill-muted", title: "fewer than 20 runs or 10 decided PRs" }, "low data")
       : el("span", { class: `pill mono ${TIER_PILL[m.tier] || ""}` }, m.tier);
     const priceTitle = (m) => m.price_source ? `${m.price_source}${m.price_in_per_mtok !== null ? ` · in $${m.price_in_per_mtok}/Mtok, out $${m.price_out_per_mtok}/Mtok` : ""}${m.free_route ? " · a :free route exists" : ""}` : "no list price found";
+    const speedCells = (m) => {
+      const sp = m.speed || {};
+      const few = (sp.timed_runs || 0) < 10;
+      const t = sp.timed_runs ? `${sp.timed_runs} timed runs, ${sp.agent_hours} agent-hours (hub run history), median ${sp.median_minutes_per_run} min per run${sp.median_minutes_to_verified_pr != null ? ` · ${sp.median_minutes_to_verified_pr} min median for runs with a verified PR` : ""}${m.filtered ? " · median is the combination's; PRs / hour is this slice's" : ""}` : "no timed runs in the hub run history";
+      return [
+        el("td", { class: `num mono${few ? " meta-text" : ""}`, title: t }, sp.minutes_per_verified_pr != null ? String(Math.round(sp.minutes_per_verified_pr)) : "—", m.speed_pareto ? el("span", { class: "pill pill-sky", style: "margin-left:4px", title: "on the speed × accuracy frontier" }, "fast") : ""),
+        el("td", { class: `num mono${few ? " meta-text" : ""}`, title: t }, sp.verified_prs_per_agent_hour != null ? sp.verified_prs_per_agent_hour.toFixed(2) : "—"),
+      ];
+    };
     const benchCell = (m) => {
       const b = m.benchmark;
       if (!b) return el("td", { class: "num meta-text", title: "model not in the Hive Commons benchmarks index" }, "—");
@@ -2398,10 +2576,10 @@
     };
     const effortCell = (m) => el("td", { class: "mono", title: m.merge_rate_source === "model" ? "merge rate is the model's over all efforts (the hub split has no closed-PR count)" : "" },
       !m.effort ? "—" : m.effort === "unknown" ? el("span", { class: "meta-text" }, "not reported") : m.effort);
-    const heads = ["#", "Tier", "Model", "Effort", "Hubs", "Runs", "Merged PRs", "Verified PR / run", "Merge rate", "PR quality #", "Merged PR / run", "95% interval", "Tokens / run", "$ / merged PR", "Pareto", "CI green 1st push", "Revert 14d", "Per-PR merge rate (benchmarks)"];
+    const heads = ["#", "Tier", "Model", "Effort", "Hubs", "Runs", "Merged PRs", "Verified PR / run", "Merge rate", "PR quality #", "Merged PR / run", "95% interval", "Agent-min / verified PR", "Verified PR / agent-h", "Tokens / run", "$ / merged PR", "Pareto", "CI green 1st push", "Revert 14d", "Per-PR merge rate (benchmarks)"];
     body.appendChild(el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Model ranking across hubs" },
       el("table", { class: "data-table" },
-        el("thead", {}, el("tr", {}, ...heads.map((h, i) => el("th", { scope: "col", class: (i >= 4 && i <= 13 && i !== 11) || i >= 15 ? "num" : "" }, h)))),
+        el("thead", {}, el("tr", {}, ...heads.map((h, i) => el("th", { scope: "col", class: (i >= 4 && i <= 15 && i !== 11) || i >= 17 ? "num" : "" }, h)))),
         el("tbody", {}, ...rows.map((m) => el("tr", { class: m.confidence === "high" ? "" : "row-low-confidence" },
           el("td", { class: "mono" }, m.rank ? `${m.tie_with_above ? "≈" : ""}${m.rank}` : "—"),
           el("td", {}, tierPill(m)),
@@ -2411,10 +2589,11 @@
           el("td", { class: "num mono" }, String(m.runs)),
           el("td", { class: "num mono" }, String(m.merged_prs)),
           el("td", { class: "num mono", title: ci(m.yield_ci95) }, pct(m.yield_rate)),
-          el("td", { class: "num mono", title: ci(m.merge_ci95) + (m.merge_rate_source === "model" ? " · model-wide (all efforts)" : "") }, pct(m.merge_rate), m.merge_rate_source === "model" ? el("span", { class: "meta-text", "aria-label": "model-wide" }, "*") : ""),
+          el("td", { class: "num mono", title: ci(m.merge_ci95) + (m.merge_rate_source === "model" ? " · model-wide (all efforts)" : m.merge_rate_source === "combination" ? " · the combination's across all hubs and repos (not this filter)" : "") }, pct(m.merge_rate), m.merge_rate_source === "model" || m.merge_rate_source === "combination" ? el("span", { class: "meta-text", "aria-label": "not from this slice" }, "*") : ""),
           el("td", { class: "num mono", title: "rank by the lower bound of merge rate; covers models with PRs but no contributor runs" }, nil(m.merge_rank) ? "—" : String(m.merge_rank)),
           el("td", { class: "num mono" }, pct(m.success_rate)),
           el("td", { class: "mono" }, ci(m.ci95)),
+          speedCells(m)[0], speedCells(m)[1],
           el("td", { class: "num mono", title: m.tokens_source ? `${m.usage_known_runs} runs reported usage (${m.tokens_source})` : "no run of this model reported tokens (only omp runs do)" }, kfmt(m.tokens_per_run), m.tokens_source === "our runs" ? el("span", { class: "meta-text" }, " ours") : ""),
           el("td", { class: "num mono", title: (m.cost_source === "hub" ? "hub-reported (the hub prices its token buckets, cache reads included)" : priceTitle(m) + " · list price, no cache discount (upper bound)") + (m.list_cost_per_merged_usd !== null && m.list_cost_per_merged_usd !== undefined && m.cost_source === "hub" ? ` · list-price estimate ${usd(m.list_cost_per_merged_usd)}` : "") },
             m.price_source === "local" && m.cost_source !== "hub" ? "local" : m.cost_per_merged_usd == null ? "—" : m.cost_sufficient ? usd(m.cost_per_merged_usd) : el("span", { class: "meta-text", title: `${m.cost_merged_n} merged PRs with a cost (30 needed)` }, `${usd(m.cost_per_merged_usd)} n<30`),
@@ -2423,8 +2602,9 @@
           el("td", { class: `num mono${m.ci_green_first_push_sufficient ? "" : " meta-text"}`, title: m.ci_green_first_push_n ? `${m.ci_green_first_push_n} PRs with a first-push CI result · ${ci(m.ci_green_first_push_ci95)}` : "no first-push CI result reported" }, !m.ci_green_first_push_n ? "—" : m.ci_green_first_push_sufficient ? pct(m.ci_green_first_push) : "n<10"),
           el("td", { class: `num mono${m.revert_sufficient ? "" : " meta-text"}`, title: m.revert_eligible_14d ? `${m.revert_eligible_14d} merged PRs old enough to check` : "no merged PR 14+ days old" }, !m.revert_eligible_14d ? "—" : m.revert_sufficient ? pct(m.revert_rate_14d) : "n<10"),
           benchCell(m)))))));
-    body.appendChild(el("p", { class: "meta-text" }, "Merged PR / run = (runs with a verified PR ÷ runs) × (merged ÷ merged + closed unmerged), summed over every hub's public effective-models ranking (all contributors, each hub's full history). Every model with runs is ranked by the lower bound of its 95% interval, so thin samples sink on their own; tiers and the frontier use high-confidence rows only (20+ runs, 10+ decided PRs). PR quality # ranks every model with decided PRs by merge rate, including a hive's own agents that have no contributor runs; ≈ marks a rank whose interval overlaps the row above (a tie within noise). Tiers: A ≥ 45%, B ≥ 30%, C ≥ 15%, D below. $ / merged PR = the hub's own figure where it reports one (it prices the token buckets, cache reads included); otherwise, marked “list”, tokens per run × list price (input share measured from our runs, no cache discount, so an upper bound) ÷ merged PR per run. Hover for the source. CI green 1st push and Revert 14d come from the hubs; the last column is the Hive Commons benchmarks' per-PR merge rate for the model across all efforts (merged ÷ PRs opened, a different unit; see below). Frontier = no other model is both at least as effective and at least as cheap. Quality, cost and speed stay separate columns, as in akitaonrails.com's LLM benchmarks v4/v5. Each row is one model + reasoning effort, from each hub's model × effort split (" + (mr.effort_hubs ?? 0) + "/" + (mr.hubs_ok ?? 0) + " hubs; a hub without it counts as effort not reported); an effort suffix in the model id (gemini-4-neon-medium) counts as the effort. * = the hubs' split has no closed-PR count, so that merge rate is the model's over all efforts; verified PR / run, runs, tokens and cost are the combination's own."));
-      renderRankingCompare(snap);
+    body.appendChild(el("p", { class: "meta-text" }, "Merged PR / run = (runs with a verified PR ÷ runs) × (merged ÷ merged + closed unmerged), summed over every hub's public effective-models ranking (all contributors, each hub's full history). Every model with runs is ranked by the lower bound of its 95% interval, so thin samples sink on their own; tiers and the frontier use high-confidence rows only (20+ runs, 10+ decided PRs). PR quality # ranks every model with decided PRs by merge rate, including a hive's own agents that have no contributor runs; ≈ marks a rank whose interval overlaps the row above (a tie within noise). Tiers: A ≥ 45%, B ≥ 30%, C ≥ 15%, D below. $ / merged PR = the hub's own figure where it reports one (it prices the token buckets, cache reads included); otherwise, marked “list”, tokens per run × list price (input share measured from our runs, no cache discount, so an upper bound) ÷ merged PR per run. Hover for the source. Agent-min / verified PR = every timed agent-minute (failed runs included) ÷ verified PRs, so failing fast does not count as fast, and Verified PR / agent-h is its inverse per hour (hover for the median run), both from the hubs' run feed as kept in the collector's run history (all contributors; grey below 10 timed runs); “fast” marks the speed × accuracy frontier. CI green 1st push and Revert 14d come from the hubs; the last column is the Hive Commons benchmarks' per-PR merge rate for the model across all efforts (merged ÷ PRs opened, a different unit; see below). Frontier = no other model is both at least as effective and at least as cheap. Quality, cost and speed stay separate columns, as in akitaonrails.com's LLM benchmarks v4/v5. Each row is one model + reasoning effort, from each hub's model × effort split (" + (mr.effort_hubs ?? 0) + "/" + (mr.hubs_ok ?? 0) + " hubs; a hub without it counts as effort not reported); an effort suffix in the model id (gemini-4-neon-medium) counts as the effort. * = the hubs' split has no closed-PR count, so that merge rate is the model's over all efforts; verified PR / run, runs, tokens and cost are the combination's own."));
+      renderRankingSpeed(snap);
+    renderRankingCompare(snap);
     renderBenchmarks(snap);
   }
 

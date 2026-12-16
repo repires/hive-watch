@@ -22,6 +22,7 @@ from typing import Any
 from .config import Config
 from . import benchmarks as bench
 from . import model_ranking as mrank
+from . import run_history as rhist
 
 TESTBED_GATE_CONTEXT = "testbed/quality-gate"
 
@@ -2194,6 +2195,7 @@ class Collector:
         self._ranking_thread: threading.Thread | None = None
         self._prices: dict[str, dict[str, Any]] = {}
         self._prices_at: float = 0.0
+        self._run_history = rhist.RunHistory(self.config.run_history_path)
         self._eff_next_attempt_at: float = 0.0
         self._eff_ok: int = 0
         self._eff_total: int = 0
@@ -2973,8 +2975,23 @@ class Collector:
             except Exception as exc:
                 return exc
 
+        def get_runs(host: str) -> Any:
+            req = urllib.request.Request(
+                f"https://{host}/api/contribute/runs?days=365&limit=500",
+                headers={"User-Agent": "hive-watch/1.0", "Accept": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.config.model_ranking_timeout) as r:
+                    return json.load(r).get("runs") or []
+            except Exception:
+                return None
+
         def fetch(host: str) -> tuple[str, Any, Any]:
             res = get(host)
+            if isinstance(res, dict):
+                runs = get_runs(host)
+                if runs is not None:
+                    self._run_history.update(host, runs)
             # Effort split: one row per model x effort x run configuration.
             split = get(host, "&group_by=model_effort_config") if isinstance(res, dict) else None
             if isinstance(split, dict) and split.get("group_by") != "model_effort_config":
@@ -3026,10 +3043,25 @@ class Collector:
         # The ranking unit is model + effort. A hub that did not answer the
         # split still counts, with its rows as "effort not reported".
         combined_src = {h: effort_payloads.get(h) or p for h, p in payloads.items()}
+        combined_agg = mrank.aggregate(combined_src, by_effort=True)
         models = mrank.rank_models(
-            mrank.aggregate(combined_src, by_effort=True), self._prices, input_share=input_share,
+            combined_agg, self._prices, input_share=input_share,
             combo_aliases=combo_aliases, own_usage=own_usage_effort, merge_fallback=fallback,
         )
+        # Per-repo split from the accumulated hub run history.
+        filter_hosts = sorted(payloads)
+        self._run_history.prune()
+        try:
+            self._run_history.save()
+        except Exception:
+            pass
+        by_key, repo_summary = rhist.repo_counts(self._run_history.rows(), rhist.alias_map(combined_agg), filter_hosts)
+        speed = repo_summary.get("speed") or {}
+        for m in models:
+            k = m.get("key") or m["model"]
+            m["repo_counts"] = sorted(by_key.get(k, []), key=lambda x: -x[2])
+            m["speed"] = speed.get(k)
+        mrank.speed_frontier(models)
         bench_summary = None
         if self.config.benchmarks_url:
             try:
@@ -3069,6 +3101,14 @@ class Collector:
                 for m in rollup[: self.config.model_ranking_max_rows]
             ],
             "benchmarks": bench_summary,
+            "filters": {
+                "hubs": [{"host": h, "name": self._registry_names.get(h) or h} for h in filter_hosts],
+                "repos": repo_summary["repos"][:300],
+                "repo_runs": repo_summary["runs"],
+                "repo_since": repo_summary["since"],
+                "history_runs": len(self._run_history),
+                "history_persisted": bool(self.config.run_history_path),
+            },
         }
         with self._lock:
             self._ranking = ranking

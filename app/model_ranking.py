@@ -268,6 +268,9 @@ def aggregate(hub_payloads: dict[str, dict[str, Any]], by_effort: bool = False) 
             g["names"].add(str(r["model"]))
             for b in r.get("backends") or ([r.get("backend")] if r.get("backend") else []):
                 g["backends"].add(str(b))
+            for sp in r.get("model_spellings") or []:
+                if sp:
+                    g["names"].add(str(sp))
             for src in r.get("sources") or []:
                 if isinstance(src, dict) and src.get("model"):
                     g["names"].add(str(src["model"]))
@@ -298,6 +301,8 @@ def aggregate(hub_payloads: dict[str, dict[str, Any]], by_effort: bool = False) 
             if prev is not None:
                 prev["runs"] += int(_num(r.get("runs")))
                 prev["merged_prs"] += int(_num(r.get("merged_prs")))
+                prev["verified"] += int(_num(r.get("verified_pr_runs")))
+                prev["closed"] += int(_num(r.get("closed_unmerged")))
                 rk = r.get("effectiveness_rank")
                 if rk is not None and (prev["rank"] is None or rk < prev["rank"]):
                     prev["rank"], prev["tier"], prev["bucket"] = rk, r.get("tier"), r["_bucket"]
@@ -310,6 +315,9 @@ def aggregate(hub_payloads: dict[str, dict[str, Any]], by_effort: bool = False) 
                     "bucket": r["_bucket"],
                     "runs": int(_num(r.get("runs"))),
                     "merged_prs": int(_num(r.get("merged_prs"))),
+                    "verified": int(_num(r.get("verified_pr_runs"))),
+                    "closed": int(_num(r.get("closed_unmerged"))),
+                    "closed_reported": closed_reported,
                 }
             )
     return models
@@ -442,7 +450,8 @@ def rank_models(
                 "backends": sorted(g["backends"]),
                 "provider": (str(price.get("id")).split("/", 1)[0] if price and price.get("id") else None),
                 "hubs": len({h["host"] for h in g["hubs"]}),
-                "hub_ranks": sorted(g["hubs"], key=lambda h: (h["rank"] is None, h["rank"] or 0))[:12],
+                # Every hub's counts: the tab's hub filter recomputes from these.
+                "hub_ranks": sorted(g["hubs"], key=lambda h: (h["rank"] is None, h["rank"] or 0)),
                 "runs": runs,
                 "issues": runs,
                 "verified_prs": vruns,
@@ -551,6 +560,29 @@ def rank_models(
     return ranked + rest
 
 
+MIN_TIMED_RUNS = 10
+
+
+def speed_frontier(models: list[dict[str, Any]], min_timed: int = MIN_TIMED_RUNS) -> None:
+    """Mark ``speed_pareto`` in place: high-confidence rows with >= ``min_timed``
+    timed runs that no other such row beats on both accuracy (merged PR per
+    run) and speed (agent-minutes per verified PR, failed runs included, so a
+    model that fails fast is not fast). The two knobs stay separate."""
+    def mins(m: dict[str, Any]) -> Any:
+        return (m.get("speed") or {}).get("minutes_per_verified_pr")
+    pool = [m for m in models if m.get("confidence") == "high" and m.get("success_rate") is not None
+            and (m.get("speed") or {}).get("timed_runs", 0) >= min_timed and mins(m) is not None]
+    for m in models:
+        m["speed_pareto"] = False
+    for m in pool:
+        sm, tm = m["success_rate"], mins(m)
+        m["speed_pareto"] = not any(
+            o is not m and o["success_rate"] >= sm and mins(o) <= tm
+            and (o["success_rate"] > sm or mins(o) < tm)
+            for o in pool
+        )
+
+
 def own_usage_by_model(runs: Iterable[dict[str, Any]], by_effort: bool = False) -> dict[str, tuple[float, int]]:
     """(tokens, runs) per canonical model (or ``model@effort``) from our own hub run rows."""
     out: dict[str, list[float]] = {}
@@ -604,5 +636,7 @@ METHOD = {
     "unattributed": "hub buckets with no resolvable model (unknown, router-alias-unresolved, combo aliases such as hive-free) are listed but never ranked",
     "unit": "one row per model + reasoning effort (each hub's group_by=model_effort_config view; run configurations of one effort fold together; a hub without the split counts as effort not reported). Effort: minimal, low, medium, high, xhigh, max, default (harness default), unknown (not reported); an effort suffix in the model id (gemini-4-neon-medium) is the effort",
     "merge_rate_source": "hub split rows carry no closed-unmerged count, so a combination's merge rate is its model's over all efforts (merge_rate_source=model); its yield (verified PR / run) is its own. model_rollup keeps the per-model rows the fallback comes from (low, medium, high, xhigh, max, minimal; default = harness default; unknown = not reported). An effort suffix on the model id (gemini-4-neon-medium) is the effort. Ranked on their own with the same rules; efforts[] on each model row summarises them",
+    "speed": "from the hubs' run feed kept in the collector's run history (duration_s per run, all contributors): median minutes per run, median minutes for runs with a verified PR, verified PRs per agent-hour. speed_pareto = no other high-confidence row (10+ timed runs) is both at least as accurate and at least as fast",
+    "decisions": "decision support for operators only: nothing in hive-watch allows, denies or switches models automatically",
     "inspiration": "akitaonrails.com LLM benchmark v4 (tiers, ties within noise) and v5 (cost per competent run, Pareto frontier)",
 }
