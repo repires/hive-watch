@@ -66,7 +66,7 @@ class TestRank(unittest.TestCase):
         self.assertEqual(len(agg["claude-x-1"]["hubs"]), 2)
 
     def test_rank_order_tiers_cost_pareto(self):
-        rows = mr.rank_models(mr.aggregate(self.payloads()), mr.build_price_index(PRICES), input_share=0.9)
+        rows = mr.rank_models(mr.aggregate(self.payloads()), mr.build_price_index(PRICES), input_share=0.9, min_runs=20)
         by = {r["model"]: r for r in rows}
         top = rows[0]
         self.assertEqual(top["model"], "claude-x-1")
@@ -84,7 +84,7 @@ class TestRank(unittest.TestCase):
         self.assertFalse(flash["cost_sufficient"] or flash["pareto"])  # ~6 merged PRs with a cost
         self.assertTrue(top["cost_sufficient"] and top["pareto"])  # 38: alone on the frontier
         relaxed = {r["model"]: r for r in mr.rank_models(mr.aggregate(self.payloads()), mr.build_price_index(PRICES),
-                                                         input_share=0.9, min_cost_n=0)}
+                                                         input_share=0.9, min_cost_n=0, min_runs=20)}
         self.assertTrue(relaxed["flash-2"]["pareto"] and relaxed["claude-x-1"]["pareto"])  # cheaper vs better
         self.assertEqual(flash["cost_rank"], 1)
         self.assertTrue(by["tiny"]["insufficient"])
@@ -101,7 +101,7 @@ class TestRank(unittest.TestCase):
     def test_dominated_model_off_frontier(self):
         p = {"h": {"ranked": [row("claude-x-1", 40, 30, 28, 2, tokens=40_000_000, known=40),
                               row("flash-2", 40, 35, 30, 1, tokens=400_000, known=40)]}}
-        rows = mr.rank_models(mr.aggregate(p), mr.build_price_index(PRICES))
+        rows = mr.rank_models(mr.aggregate(p), mr.build_price_index(PRICES), min_runs=20)
         by = {r["model"]: r for r in rows}
         self.assertTrue(by["flash-2"]["pareto"])
         self.assertFalse(by["claude-x-1"]["pareto"])
@@ -163,9 +163,15 @@ class TestRank(unittest.TestCase):
 class TestGateKpi(unittest.TestCase):
     NOW = dt.datetime(2026, 12, 15, 18, 0, tzinfo=dt.timezone.utc)
 
+    def test_known_needs_fifty_runs(self):
+        self.assertEqual(mr.MIN_RUNS, 50)
+        p = {"h": {"ranked": [row("m-49", 49, 40, 30, 2, known=49), row("m-50", 50, 40, 30, 2, known=50)]}}
+        by = {r["model"]: r for r in mr.rank_models(mr.aggregate(p), {})}
+        self.assertEqual((by["m-49"]["confidence"], by["m-50"]["confidence"]), ("low", "high"))
+
     def test_ci_green_counts_only_passing_verified_prs(self):
         runs = []
-        for i in range(20):
+        for i in range(50):
             runs.append({"ts": "2026-12-15T10:00:00Z", "model": "m", "repo": "r/t", "number": i, "outcome": "completed",
                          "pr_verified": "true" if i < 3 else None, "pr_url": f"https://github.com/r/t/pull/{100 + i}" if i < 3 else None,
                          "_hub_host": "h"})
@@ -174,7 +180,7 @@ class TestGateKpi(unittest.TestCase):
         m = k["models"][0]
         self.assertEqual(m["verified_issues"], 3)
         self.assertEqual(m["ci_green_issues"], 1)
-        self.assertEqual(m["ci_green_rate"], 5.0)
+        self.assertEqual(m["ci_green_rate"], 2.0)
         self.assertEqual(m["gate"], {"success": 1, "failure": 1, "unknown": 1})
         self.assertEqual(k["totals"]["ci_green_issues"], 1)
 

@@ -1396,11 +1396,11 @@ class TestPrKpi(unittest.TestCase):
         self.assertEqual(kpi["24h"]["totals"]["verified_prs"], 1)
 
     def test_kpi_rate_at_threshold(self) -> None:
-        runs = [self._run("2026-12-15T10:00:00Z", number=i + 1, pr_verified="true" if i == 0 else None) for i in range(20)]
+        runs = [self._run("2026-12-15T10:00:00Z", number=i + 1, pr_verified="true" if i == 0 else None) for i in range(50)]
         kpi = compute_pr_kpi(runs, [], now=self.NOW)
         m = kpi["24h"]["models"][0]
         self.assertFalse(m["insufficient"])
-        self.assertEqual(m["rate"], 5.0)
+        self.assertEqual(m["rate"], 2.0)
 
     def test_churn_abandonment_in_roll_window_excluded(self) -> None:
         start = dt.datetime(2026, 12, 15, 16, 5, tzinfo=dt.timezone.utc)
@@ -1700,10 +1700,10 @@ class TestKpiRateClamp(unittest.TestCase):
 
     def test_repeat_verified_issue_counts_once(self) -> None:
         runs = [{"ts": "2026-12-15T10:00:00Z", "model": "m", "repo": "o/a", "number": 1 if i < 3 else i, "outcome": "completed",
-                 "pr_verified": "true" if i < 3 else None, "_hub_host": "h"} for i in range(20)]
+                 "pr_verified": "true" if i < 3 else None, "_hub_host": "h"} for i in range(50)]
         m = compute_pr_kpi(runs, [], now=self.NOW)["24h"]["models"][0]
-        self.assertEqual(m["issues"], 18)
+        self.assertEqual(m["issues"], 48)
         self.assertEqual(m["verified_prs"], 3)
         self.assertEqual(m["verified_issues"], 1)
-        self.assertEqual(m["rate"], round(100 / 18, 1))
-        self.assertEqual(m["ci95"], list(wilson_ci(1, 18)))
+        self.assertEqual(m["rate"], round(100 / 48, 1))
+        self.assertEqual(m["ci95"], list(wilson_ci(1, 48)))

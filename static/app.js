@@ -193,7 +193,7 @@
     for (const win of ["24h", "7d"]) {
       const w = kpi[win] || {};
       const t = w.totals || {};
-      const rate = (t.runs || 0) >= 20 && t.issues ? ((t.verified_issues ?? t.verified_prs) * 100 / t.issues).toFixed(1) + "% of issues got a verified PR" : `insufficient data, ${t.runs ?? 0} runs`;
+      const rate = (t.runs || 0) >= 50 && t.issues ? ((t.verified_issues ?? t.verified_prs) * 100 / t.issues).toFixed(1) + "% of issues got a verified PR" : `insufficient data, ${t.runs ?? 0} runs`;
       body.appendChild(el("div", { style: "display:flex;gap:8px;flex-wrap:wrap;align-items:baseline" },
         el("span", { class: "pill pill-muted mono" }, win),
         el("strong", {}, `${t.verified_prs ?? 0} verified PRs / ${t.issues ?? 0} distinct issues (${rate})`),
@@ -2046,7 +2046,7 @@
         el("div", { class: "card-header" },
           el("div", { class: "card-title-group" },
             el("h2", { id: "h-testbed" }, "Testbed — models on a test copy of Hive"),
-            el("span", { class: "meta-text" }, "verified PRs / issues attempted per model · 20+ runs · Wilson 95% interval"))),
+            el("span", { class: "meta-text" }, "verified PRs / issues attempted per model · 50+ runs · Wilson 95% interval"))),
         el("div", { id: "testbed-body" }));
       panel.appendChild(card);
     }
@@ -2162,7 +2162,7 @@
       const succ = y === 0 ? 0 : mrate != null ? y * mrate : null;
       const ci = yCi && mCi ? [yCi[0] * mCi[0], yCi[1] * mCi[1]] : null;
       const decided = ownMerge ? merged + closed : (m.merged_prs || 0) + (m.closed_unmerged || 0);
-      const high = runs >= 20 && succ != null && (decided >= 10 || (ci && ci[1] < 0.15));
+      const high = runs >= 50 && succ != null && (decided >= 10 || (ci && ci[1] < 0.15));
       const tier = !high || succ == null ? null : (TIER_CUTS.find(([, c]) => succ >= c) || ["D"])[0];
       const pc = (v) => (v == null ? null : Math.round(v * 1000) / 10);
       out.push({ ...m, runs, verified_prs: ver, yield_rate: pc(y), yield_ci95: yCi ? yCi.map(pc) : null,
@@ -2210,6 +2210,12 @@
   // One tier colour scheme for the ranking table pills and the chart.
   const TIER_PILL = { A: "pill-green", B: "pill-sky", C: "pill-amber", D: "pill-red" };
   const TIER_VARS = { A: ["var(--green-bg)", "var(--green)"], B: ["var(--sky-bg)", "var(--sky)"], C: ["var(--amber-bg)", "var(--amber)"], D: ["var(--red-bg)", "var(--red-pill-text)"] };
+  // Maintainer bar for a new model: 50 runs, ideally one contributor's, before calling it.
+  const evalTitle = (m) => {
+    const e = m.evaluation || {};
+    const who = e.contributors != null ? `${e.contributors} contributor${e.contributors === 1 ? "" : "s"} across the ${e.history_runs} runs we hold run-level records for; most by one contributor: ${e.top_contributor_runs}` : "contributors not known yet (no run-level records)";
+    return `${m.runs || 0} of 50 runs needed before this combination counts as known · ${who}`;
+  };
   const tierPillStyle = (m) => {
     if (m.unattributed) return { text: "unattributed", bg: "var(--bg-surface)", fg: "var(--text-secondary)" };
     if (m.confidence !== "high" || !TIER_VARS[m.tier]) return { text: "low data", bg: "var(--bg-surface)", fg: "var(--text-secondary)" };
@@ -2290,7 +2296,7 @@
         el("thead", {}, el("tr", {}, ...["Hub", "Status", "Models", "Runs", "Runs since"].map((h, i) => el("th", { scope: "col", class: i === 2 || i === 3 ? "num" : "" }, h)))),
         el("tbody", {}, ...hubs.map((h) => el("tr", {},
           el("td", { title: h.host }, h.name || h.host),
-          el("td", {}, el("span", { class: `pill ${h.ok ? "pill-green" : "pill-red"}` }, h.ok ? "answered" : `unreachable (${h.error || "error"})`)),
+          el("td", {}, (h.stale ? el("span", { class: "pill pill-amber", title: `Failed this refresh (${h.error || "error"}); showing its last good data` }, `stale, data from ${String(h.data_as_of || "").slice(0, 16).replace("T", " ")} UTC`) : el("span", { class: `pill ${h.ok ? "pill-green" : "pill-red"}` }, h.ok ? "answered" : `unreachable (${h.error || "error"})`))),
           el("td", { class: "num mono" }, String(h.models ?? 0)),
           el("td", { class: "num mono" }, String(h.runs ?? 0)),
           el("td", { class: "mono" }, String(h.runs_since || "—").slice(0, 10))))))));
@@ -2448,6 +2454,7 @@
       ["Median claim → PR", (m) => (m.median_claim_to_pr_minutes != null ? `${m.median_claim_to_pr_minutes} min` : "—")],
       ["Median PR → merge", (m) => (m.median_pr_to_merge_minutes != null ? `${Math.round(m.median_pr_to_merge_minutes)} min` : "—")],
       ["Agent-minutes / verified PR", (m) => ((m.speed || {}).minutes_per_verified_pr != null ? String(Math.round(m.speed.minutes_per_verified_pr)) : "—")],
+      ["Evaluation (50 runs to know)", (m) => { const e = m.evaluation || {}; return `${e.status === "known" ? "known" : "evaluating"}: ${m.runs || 0}/50 runs${e.contributors != null ? ` · ${e.contributors} contributor(s), top ${e.top_contributor_runs} of ${e.history_runs} recorded` : ""}`; }],
       ["Median minutes / run", (m) => ((m.speed || {}).median_minutes_per_run != null ? `${Math.round(m.speed.median_minutes_per_run)} (${m.speed.timed_runs} timed)` : "—")],
       ["Verified PR / agent-hour", (m) => ((m.speed || {}).verified_prs_per_agent_hour != null ? m.speed.verified_prs_per_agent_hour.toFixed(2) : "—")],
       ["Tokens / run", (m) => (m.tokens_per_run != null ? m.tokens_per_run.toLocaleString() : "—")],
@@ -2584,8 +2591,10 @@
     body.appendChild(el("p", { class: "meta-text" }, `${rankingRows(snap).length} model + effort combinations${rankingView.hub || rankingView.repo ? " (filtered)" : ""}: ${counts.high || 0} high confidence, ${counts.low || 0} low, ${counts.unattributed || 0} unattributed buckets${counts.none ? `, ${counts.none} without data` : ""}. Every model with runs gets a rank; thin samples sink because the rank uses the interval's lower bound.`));
     if (!rows.length) { body.appendChild(el("p", { class: "meta-text" }, "No model has enough runs yet.")); return; }
     const tierPill = (m) => m.unattributed ? el("span", { class: "pill pill-muted" }, "unattributed")
-      : m.confidence !== "high" ? el("span", { class: "pill pill-muted", title: "fewer than 20 runs or 10 decided PRs" }, "low data")
-      : el("span", { class: `pill mono ${TIER_PILL[m.tier] || ""}` }, m.tier);
+      : m.confidence !== "high" ? ((m.runs || 0) < 50
+        ? el("span", { class: "pill pill-muted mono", title: evalTitle(m) }, `evaluating ${m.runs || 0}/50`)
+        : el("span", { class: "pill pill-muted", title: "50+ runs but fewer than 10 decided PRs" }, "low data"))
+      : el("span", { class: `pill mono ${TIER_PILL[m.tier] || ""}`, title: evalTitle(m).replace("of 50 runs needed before this combination counts as known", "runs (50 needed to count as known)") }, m.tier);
     const priceTitle = (m) => m.price_source ? `${m.price_source}${m.price_in_per_mtok !== null ? ` · in $${m.price_in_per_mtok}/Mtok, out $${m.price_out_per_mtok}/Mtok` : ""}${m.free_route ? " · a :free route exists" : ""}` : "no list price found";
     const speedCells = (m) => {
       const sp = m.speed || {};
@@ -2631,7 +2640,7 @@
           el("td", { class: `num mono${m.ci_green_first_push_sufficient ? "" : " meta-text"}`, title: m.ci_green_first_push_n ? `${m.ci_green_first_push_n} PRs with a first-push CI result · ${ci(m.ci_green_first_push_ci95)}` : "no first-push CI result reported" }, !m.ci_green_first_push_n ? "—" : m.ci_green_first_push_sufficient ? pct(m.ci_green_first_push) : "n<10"),
           el("td", { class: `num mono${m.revert_sufficient ? "" : " meta-text"}`, title: m.revert_eligible_14d ? `${m.revert_eligible_14d} merged PRs old enough to check` : "no merged PR 14+ days old" }, !m.revert_eligible_14d ? "—" : m.revert_sufficient ? pct(m.revert_rate_14d) : "n<10"),
           benchCell(m)))))));
-    body.appendChild(el("p", { class: "meta-text" }, "Merged PR / run = (runs with a verified PR ÷ runs) × (merged ÷ merged + closed unmerged), summed over every hub's public effective-models ranking (all contributors, each hub's full history). Every model with runs is ranked by the lower bound of its 95% interval, so thin samples sink on their own; tiers and the frontier use high-confidence rows only (20+ runs, 10+ decided PRs). PR quality # ranks every model with decided PRs by merge rate, including a hive's own agents that have no contributor runs; ≈ marks a rank whose interval overlaps the row above (a tie within noise). Tiers: A ≥ 45%, B ≥ 30%, C ≥ 15%, D below. $ / merged PR = the hub's own figure where it reports one (it prices the token buckets, cache reads included); otherwise, marked “list”, tokens per run × list price (input share measured from our runs, no cache discount, so an upper bound) ÷ merged PR per run. Hover for the source. Agent-min / verified PR = every timed agent-minute (failed runs included) ÷ verified PRs, so failing fast does not count as fast, and Verified PR / agent-h is its inverse per hour (hover for the median run), both from the hubs' run feed as kept in the collector's run history (all contributors; grey below 10 timed runs); “fast” marks the speed × accuracy frontier. CI green 1st push and Revert 14d come from the hubs; the last column is the Hive Commons benchmarks' per-PR merge rate for the model across all efforts (merged ÷ PRs opened, a different unit; see below). Frontier = no other model is both at least as effective and at least as cheap. Quality, cost and speed stay separate columns, as in akitaonrails.com's LLM benchmarks v4/v5. Each row is one model + reasoning effort, from each hub's model × effort split (" + (mr.effort_hubs ?? 0) + "/" + (mr.hubs_ok ?? 0) + " hubs; a hub without it counts as effort not reported); an effort suffix in the model id (gemini-4-neon-medium) counts as the effort. * = the hubs' split has no closed-PR count, so that merge rate is the model's over all efforts; verified PR / run, runs, tokens and cost are the combination's own."));
+    body.appendChild(el("p", { class: "meta-text" }, "Merged PR / run = (runs with a verified PR ÷ runs) × (merged ÷ merged + closed unmerged), summed over every hub's public effective-models ranking (all contributors, each hub's full history). Every model with runs is ranked by the lower bound of its 95% interval, so thin samples sink on their own; tiers and the frontier use high-confidence rows only (50+ runs, 10+ decided PRs). PR quality # ranks every model with decided PRs by merge rate, including a hive's own agents that have no contributor runs; ≈ marks a rank whose interval overlaps the row above (a tie within noise). Tiers: A ≥ 45%, B ≥ 30%, C ≥ 15%, D below. $ / merged PR = the hub's own figure where it reports one (it prices the token buckets, cache reads included); otherwise, marked “list”, tokens per run × list price (input share measured from our runs, no cache discount, so an upper bound) ÷ merged PR per run. Hover for the source. Agent-min / verified PR = every timed agent-minute (failed runs included) ÷ verified PRs, so failing fast does not count as fast, and Verified PR / agent-h is its inverse per hour (hover for the median run), both from the hubs' run feed as kept in the collector's run history (all contributors; grey below 10 timed runs); “fast” marks the speed × accuracy frontier. CI green 1st push and Revert 14d come from the hubs; the last column is the Hive Commons benchmarks' per-PR merge rate for the model across all efforts (merged ÷ PRs opened, a different unit; see below). Frontier = no other model is both at least as effective and at least as cheap. Quality, cost and speed stay separate columns, as in akitaonrails.com's LLM benchmarks v4/v5. Each row is one model + reasoning effort, from each hub's model × effort split (" + (mr.effort_hubs ?? 0) + "/" + (mr.hubs_ok ?? 0) + " hubs; a hub without it counts as effort not reported); an effort suffix in the model id (gemini-4-neon-medium) counts as the effort. * = the hubs' split has no closed-PR count, so that merge rate is the model's over all efforts; verified PR / run, runs, tokens and cost are the combination's own."));
       renderRankingSpeed(snap);
     renderRankingCompare(snap);
     renderBenchmarks(snap);

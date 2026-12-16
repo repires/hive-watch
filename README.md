@@ -39,7 +39,7 @@ New: `model_ranking` — cross-hub model ranking, refreshed every 15 min in a ba
 - `merge_rate` is merged ÷ (merged + closed unmerged).
 - `success_rate` is yield × merge rate, the expected merged PR per run. `ci95` multiplies the Wilson bounds of the two rates.
 - `rank` orders models by the lower bound of `ci95`. `tie_with_above` is set when a model's interval overlaps the row above.
-- Every attributed model with runs gets a `rank`; thin samples sink on their own. `confidence` is `high` (20+ runs and 10+ decided PRs, or the whole interval already below tier C) or `low`.
+- Every attributed model with runs gets a `rank`; thin samples sink on their own. `confidence` is `high` (50+ runs and 10+ decided PRs, or the whole interval already below tier C) or `low`.
 - `tier` is A from 45%, B from 30%, C from 15%, and D below that, for high-confidence rows only.
 - `merge_rank` ranks every model with decided PRs by the lower bound of merge rate, including a hive's own agents that have no contributor runs.
 - Spelling variants are folded: a trailing dot, `-free` and `-contributor` suffixes.
@@ -51,6 +51,10 @@ New: `model_ranking` — cross-hub model ranking, refreshed every 15 min in a ba
 The method follows akitaonrails.com's LLM benchmarks v4/v5: quality, cost and speed stay separate columns, and small gaps count as ties.
 
 Speed is the second knob, kept apart from accuracy (merged PR per run). The hubs' own `median_claim_to_pr_minutes` is 0 for every row, so speed comes from `duration_s` in the hubs' run feed kept in the run history. Each row gets `speed` = `{timed_runs, minutes_per_verified_pr, median_minutes_per_run, median_minutes_to_verified_pr, agent_hours, verified_prs_per_agent_hour}`. `minutes_per_verified_pr` (every timed agent-minute, failed runs included, ÷ verified PRs) is the speed axis, so a model that fails in seconds does not look fast. `speed_pareto` marks the speed × accuracy frontier (high confidence, 10+ timed runs, at least one verified PR). The tab draws it as a numbered scatter: 1 = most accurate, and every point is listed in the table under the chart. MCP `get_model_ranking` sorts with `sort_by: speed` (fewest agent-minutes per verified PR) or `per_hour`.
+
+New models: a maintainer's bar (2026-12-16) is 50 runs, ideally one contributor's, before a model counts as known, so `confidence: high` needs 50+ runs (testbed KPIs use the same floor). Each row carries `evaluation` = `{target_runs: 50, runs, status: known|evaluating, contributors, top_contributor_runs, history_runs, runs_without_user}`. Contributors are counted from the run history, which keeps a 12-character SHA-256 of each hub username (never the name) and covers only the runs we hold run-level records for (`history_runs`). The tab shows `evaluating n/50` in place of a tier. Only hive data is used, never benchmark numbers from the web.
+
+Hub outages: a hub that fails a refresh keeps its last good answer for up to 72 hours (`hubs[].stale`, `data_as_of`, `hubs_stale`; cache in `/data/hub-last-good.json.gz`), so one bad refresh no longer drops its models from the ranking.
 
 All of this is decision support. Nothing in hive-watch allows, denies or switches models automatically. Hive maintainers asked for exactly this on 2026-12-15: stats inform an operator's explicit choice.
 

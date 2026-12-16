@@ -11,6 +11,7 @@ plain strings from the hub, so nothing here assumes a forge.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import threading
@@ -36,9 +37,9 @@ class RunHistory:
             try:
                 with open(path) as f:
                     data = json.load(f)
-                # v1 rows had no duration (6 fields); keep them with duration unknown.
-                self._rows = {k: (v + [None] if len(v) == 6 else v) for k, v in (data.get("rows") or {}).items()
-                              if isinstance(v, list) and len(v) in (6, 7)}
+                # v1 rows had no duration (6 fields), v2 no contributor (7); pad with unknown.
+                self._rows = {k: (v + [None] * (8 - len(v))) for k, v in (data.get("rows") or {}).items()
+                              if isinstance(v, list) and len(v) in (6, 7, 8)}
             except Exception:
                 self._rows = {}
 
@@ -56,7 +57,8 @@ class RunHistory:
                     dur = round(float(dur), 1) if dur is not None and float(dur) > 0 else None
                 except (TypeError, ValueError):
                     dur = None
-                row = [host, repo, str(r.get("model") or ""), str(r.get("effort") or ""), _verified(r.get("pr_verified")), ts, dur]
+                row = [host, repo, str(r.get("model") or ""), str(r.get("effort") or ""), _verified(r.get("pr_verified")), ts, dur,
+                       user_hash(r.get("username"))]
                 if key not in self._rows:
                     new += 1
                 if self._rows.get(key) != row:
@@ -79,7 +81,7 @@ class RunHistory:
         if not self.path or not self._dirty:
             return
         with self._lock:
-            payload = {"version": 2, "rows": self._rows}
+            payload = {"version": 3, "rows": self._rows}
             self._dirty = False
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
@@ -108,6 +110,12 @@ def alias_map(agg: dict[str, dict[str, Any]]) -> dict[str, str]:
     return out
 
 
+def user_hash(name: Any) -> str | None:
+    """Short one-way hash of a hub username: counts distinct contributors without storing names."""
+    n = str(name or "").strip().lower()
+    return hashlib.sha256(n.encode()).hexdigest()[:12] if n else None
+
+
 def _median(xs: list[float]) -> float | None:
     if not xs:
         return None
@@ -124,10 +132,13 @@ def repo_counts(rows: Iterable[list[Any]], aliases: dict[str, str], hosts: list[
     repos: dict[str, dict[str, Any]] = {}
     durs: dict[str, list[float]] = {}
     durs_ver: dict[str, list[float]] = {}
+    users: dict[str, dict[str, int]] = {}
+    unknown_user: dict[str, int] = {}
     oldest = None
     for row in rows:
         host, repo, model, effort, verified, ts = row[:6]
         dur = row[6] if len(row) > 6 else None
+        user = row[7] if len(row) > 7 else None
         if host not in host_ix:
             continue
         b, e = split_effort(model, effort)
@@ -136,6 +147,11 @@ def repo_counts(rows: Iterable[list[Any]], aliases: dict[str, str], hosts: list[
             continue
         key = f"{base}@{e}"
         a = acc.setdefault((key, repo, host_ix[host]), [0, 0, 0, 0.0, 0])
+        if user:
+            u = users.setdefault(key, {})
+            u[user] = u.get(user, 0) + 1
+        else:
+            unknown_user[key] = unknown_user.get(key, 0) + 1
         a[0] += 1
         a[1] += 1 if verified else 0
         if dur:
@@ -173,6 +189,10 @@ def repo_counts(rows: Iterable[list[Any]], aliases: dict[str, str], hosts: list[
                         key=lambda r: -r["runs"]),
         "since": oldest,
         "speed": speed,
+        # Per key: distinct contributors and the most runs any one contributor made
+        # (a maintainer's bar for a new model: one user, 50 runs).
+        "contributors": {k: {"contributors": len(u), "top_contributor_runs": max(u.values()), "history_runs": sum(u.values()),
+                             "runs_without_user": unknown_user.get(k, 0)} for k, u in users.items()},
         "runs": sum(r["runs"] for r in repos.values()),
     }
     return by_key, summary

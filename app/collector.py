@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import bisect
 import datetime as dt
+import gzip
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -23,6 +25,17 @@ from .config import Config
 from . import benchmarks as bench
 from . import model_ranking as mrank
 from . import run_history as rhist
+
+# A hub that fails a refresh keeps its last good answer this long (marked stale).
+HUB_CACHE_MAX_HOURS = 72
+
+
+def _age_hours(ts: Any) -> float:
+    try:
+        t = dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        return (dt.datetime.now(dt.timezone.utc) - t).total_seconds() / 3600
+    except Exception:
+        return float("inf")
 
 TESTBED_GATE_CONTEXT = "testbed/quality-gate"
 
@@ -1478,7 +1491,7 @@ def compute_pr_kpi(
     Restart abandonments (outcome abandoned, disconnect cause, inside a
     roll window around a relay container start) are excluded from every
     rate and reported separately as self-inflicted churn. Models/hubs with
-    under 20 eligible runs get insufficient=True and rate=None.
+    under 50 eligible runs get insufficient=True and rate=None.
 
     Hubs cap /api/contribute/runs at 500 rows with no paging. ``capped_since``
     maps a capped hub to its oldest returned run; a window that starts before
@@ -1521,7 +1534,7 @@ def compute_pr_kpi(
         for key in sorted(groups, key=lambda k: (-groups[k]["runs"], str(k))):
             g = groups[key]
             issues = len(g["issues_set"])
-            insufficient = 20 > g["runs"]
+            insufficient = mrank.MIN_RUNS > g["runs"]
             verified_issues = len(g["verified_set"])  # rate = issues with >=1 verified PR / issues (never over 100%)
             rate = None if insufficient or issues == 0 else round(verified_issues * 100.0 / issues, 1)
             ci = wilson_ci(verified_issues, issues)
@@ -2196,6 +2209,9 @@ class Collector:
         self._prices: dict[str, dict[str, Any]] = {}
         self._prices_at: float = 0.0
         self._run_history = rhist.RunHistory(self.config.run_history_path)
+        # Last good effective-models answers per hub: a hub that fails one refresh keeps
+        # its previous data (marked stale) instead of vanishing from the ranking.
+        self._hub_last_good: dict[str, dict[str, Any]] = self._load_hub_cache()
         self._eff_next_attempt_at: float = 0.0
         self._eff_ok: int = 0
         self._eff_total: int = 0
@@ -2959,6 +2975,31 @@ class Collector:
         testbed_hosts = {h for h in hosts if h.startswith(("172.", "127.", "localhost", "192.168."))}
         return sorted(hosts - testbed_hosts)
 
+    def _hub_cache_path(self) -> str:
+        p = self.config.run_history_path
+        return os.path.join(os.path.dirname(p), "hub-last-good.json.gz") if p else ""
+
+    def _load_hub_cache(self) -> dict[str, dict[str, Any]]:
+        path = self._hub_cache_path()
+        try:
+            with gzip.open(path, "rt") as f:
+                data = json.load(f)
+            return {h: v for h, v in data.items() if isinstance(v, dict) and isinstance(v.get("res"), dict)}
+        except Exception:
+            return {}
+
+    def _save_hub_cache(self) -> None:
+        path = self._hub_cache_path()
+        if not path:
+            return
+        try:
+            tmp = path + ".tmp"
+            with gzip.open(tmp, "wt") as f:
+                json.dump(self._hub_last_good, f, separators=(",", ":"))
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
     def _refresh_model_ranking(
         self, hosts: list[str], combo_aliases: list[str], input_share: float | None,
         own_usage: dict[str, tuple[float, int]] | None = None,
@@ -3005,6 +3046,14 @@ class Collector:
         with ThreadPoolExecutor(max_workers=8) as pool:
             for host, res, split in pool.map(fetch, hosts):
                 ok = isinstance(res, dict)
+                stale_at, error = None, None
+                cached = self._hub_last_good.get(host)
+                if ok:
+                    self._hub_last_good[host] = {"res": res, "split": split if isinstance(split, dict) else None,
+                                                 "at": started.isoformat().replace("+00:00", "Z")}
+                elif cached and _age_hours(cached.get("at")) <= HUB_CACHE_MAX_HOURS:
+                    error = type(res).__name__
+                    res, split, stale_at, ok = cached["res"], cached.get("split"), cached.get("at"), True
                 if ok:
                     payloads[host] = res
                 if isinstance(split, dict):
@@ -3014,7 +3063,9 @@ class Collector:
                     "host": host,
                     "name": self._registry_names.get(host) or host,
                     "ok": ok,
-                    "error": None if ok else type(res).__name__,
+                    "error": (error if stale_at else None) if ok else type(res).__name__,
+                    "stale": bool(stale_at),
+                    "data_as_of": stale_at,
                     "models": len(rows),
                     "runs": int(sum(float(r.get("runs") or 0) for r in rows)),
                     "window": res.get("window") if ok else None,
@@ -3057,11 +3108,22 @@ class Collector:
             pass
         by_key, repo_summary = rhist.repo_counts(self._run_history.rows(), rhist.alias_map(combined_agg), filter_hosts)
         speed = repo_summary.get("speed") or {}
+        contrib = repo_summary.get("contributors") or {}
         for m in models:
             k = m.get("key") or m["model"]
             m["repo_counts"] = sorted(by_key.get(k, []), key=lambda x: -x[2])
             m["speed"] = speed.get(k)
+            c = contrib.get(k) or {}
+            # A maintainer's bar for a new model: 50 runs (ideally one user's) before calling it.
+            m["evaluation"] = {
+                "target_runs": mrank.MIN_RUNS, "runs": int(m.get("runs") or 0),
+                "status": "known" if (m.get("runs") or 0) >= mrank.MIN_RUNS else "evaluating",
+                "contributors": c.get("contributors"), "top_contributor_runs": c.get("top_contributor_runs"),
+                "history_runs": c.get("history_runs"),
+                "runs_without_user": c.get("runs_without_user"),
+            }
         mrank.speed_frontier(models)
+        self._save_hub_cache()
         bench_summary = None
         if self.config.benchmarks_url:
             try:
@@ -3087,7 +3149,8 @@ class Collector:
             "method": {**mrank.METHOD, "input_share": input_share or mrank.DEFAULT_INPUT_SHARE,
                        "input_share_source": "measured from our hub runs" if input_share else "default",
                        "price_list": self.config.price_list_url, "prices_known": len(self._prices)},
-            "hubs_ok": sum(1 for h in hubs if h["ok"]),
+            "hubs_ok": sum(1 for h in hubs if h["ok"] and not h.get("stale")),
+            "hubs_stale": sum(1 for h in hubs if h.get("stale")),
             "hubs_total": len(hubs),
             "hubs": hubs,
             "windows": ["all"],

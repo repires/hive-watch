@@ -31,7 +31,7 @@ import math
 import re
 from typing import Any, Iterable
 
-MIN_RUNS = 20
+MIN_RUNS = 50  # maintainer bar (2026-12-16): 50 runs before a model is known
 MIN_DECIDED_PRS = 10
 # hivecommons/benchmarks METHODOLOGY.md section 4: rates need n >= 10, cost
 # per merged PR needs 30 merged PRs with a cost estimate.

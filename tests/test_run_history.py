@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import tempfile
 import unittest
@@ -72,3 +73,23 @@ class TestSpeed(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestContributors(unittest.TestCase):
+    def test_contributors_hashed_and_counted(self):
+        h = rh.RunHistory("")
+        runs = [{"ts": f"2026-12-15T10:0{i}:00Z", "repo": "o/r", "task_id": str(i), "model": "m", "effort": "high",
+                 "pr_verified": "true", "username": "alice" if i < 3 else "Bob"} for i in range(5)]
+        runs.append({"ts": "2026-12-15T11:00:00Z", "repo": "o/r", "task_id": "x", "model": "m", "effort": "high"})
+        h.update("hub", runs)
+        self.assertNotIn("alice", json.dumps(h.rows()))  # names are never stored
+        _, summary = rh.repo_counts(h.rows(), {"m": "m"}, ["hub"])
+        self.assertEqual(summary["contributors"]["m@high"], {"contributors": 2, "top_contributor_runs": 3, "history_runs": 5, "runs_without_user": 1})
+
+    def test_old_rows_padded(self):
+        import os, tempfile
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "h.json")
+        with open(p, "w") as f:
+            json.dump({"version": 2, "rows": {"k": ["hub", "o/r", "m", "", True, "2026-12-15T10:00:00Z", 60.0]}}, f)
+        self.assertEqual(len(rh.RunHistory(p).rows()[0]), 8)
