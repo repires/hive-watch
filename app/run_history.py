@@ -148,8 +148,9 @@ def repo_counts(rows: Iterable[list[Any]], aliases: dict[str, str], hosts: list[
         key = f"{base}@{e}"
         a = acc.setdefault((key, repo, host_ix[host]), [0, 0, 0, 0.0, 0])
         if user:
-            u = users.setdefault(key, {})
-            u[user] = u.get(user, 0) + 1
+            for k in (key, f"{base}@*"):  # per combination, and per model over all efforts
+                u = users.setdefault(k, {})
+                u[user] = u.get(user, 0) + 1
         else:
             unknown_user[key] = unknown_user.get(key, 0) + 1
         a[0] += 1

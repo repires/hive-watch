@@ -93,3 +93,13 @@ class TestContributors(unittest.TestCase):
         with open(p, "w") as f:
             json.dump({"version": 2, "rows": {"k": ["hub", "o/r", "m", "", True, "2026-12-15T10:00:00Z", 60.0]}}, f)
         self.assertEqual(len(rh.RunHistory(p).rows()[0]), 8)
+
+
+class TestContributorsModelScope(unittest.TestCase):
+    def test_model_wide_bucket(self):
+        h = rh.RunHistory("")
+        h.update("hub", [{"ts": f"2026-12-15T10:0{i}:00Z", "repo": "o/r", "task_id": str(i), "model": "m",
+                          "effort": "high" if i % 2 else "low", "username": f"u{i % 2}"} for i in range(4)])
+        _, s = rh.repo_counts(h.rows(), {"m": "m"}, ["hub"])
+        self.assertEqual(s["contributors"]["m@*"]["contributors"], 2)
+        self.assertEqual(s["contributors"]["m@high"]["contributors"], 1)

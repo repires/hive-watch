@@ -2213,7 +2213,7 @@
   // Maintainer bar for a new model: 50 runs, ideally one contributor's, before calling it.
   const evalTitle = (m) => {
     const e = m.evaluation || {};
-    const who = e.contributors != null ? `${e.contributors} contributor${e.contributors === 1 ? "" : "s"} across the ${e.history_runs} runs we hold run-level records for; most by one contributor: ${e.top_contributor_runs}` : "contributors not known yet (no run-level records)";
+    const who = e.contributors != null ? `${e.contributors} contributor${e.contributors === 1 ? "" : "s"} across the ${e.history_runs} runs we hold run-level records for; most by one contributor: ${e.top_contributor_runs}${e.contributors_scope === "model" ? " (model over all efforts)" : ""}` : "contributors not known yet (no run-level records)";
     return `${m.runs || 0} of 50 runs needed before this combination counts as known · ${who}`;
   };
   const tierPillStyle = (m) => {

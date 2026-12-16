@@ -3113,13 +3113,15 @@ class Collector:
             k = m.get("key") or m["model"]
             m["repo_counts"] = sorted(by_key.get(k, []), key=lambda x: -x[2])
             m["speed"] = speed.get(k)
-            c = contrib.get(k) or {}
+            # Effort labels can differ between the hub split and the run feed: fall back to the model.
+            c = contrib.get(k) or contrib.get(f"{m['model']}@*") or {}
+            c_scope = "combination" if contrib.get(k) else ("model" if c else None)
             # A maintainer's bar for a new model: 50 runs (ideally one user's) before calling it.
             m["evaluation"] = {
                 "target_runs": mrank.MIN_RUNS, "runs": int(m.get("runs") or 0),
                 "status": "known" if (m.get("runs") or 0) >= mrank.MIN_RUNS else "evaluating",
                 "contributors": c.get("contributors"), "top_contributor_runs": c.get("top_contributor_runs"),
-                "history_runs": c.get("history_runs"),
+                "history_runs": c.get("history_runs"), "contributors_scope": c_scope,
                 "runs_without_user": c.get("runs_without_user"),
             }
         mrank.speed_frontier(models)
