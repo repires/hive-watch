@@ -338,14 +338,14 @@ const TOOL_DEFS = [
     name: "get_model_ranking",
     title: "Model ranking",
     description:
-      "Cross-hub ranking of LLM models from every registered Hive hub's public effective-models data (all contributors): runs, verified-PR yield, maintainer merge rate, success_rate = expected merged PR per run with a 95% interval, rank (by the interval's lower bound; tie_with_above marks overlaps), tier A-D, tokens per run, cost per run and per merged PR at list price (upper bound, no cache discount), and whether the model is on the cost/quality Pareto frontier. Every model with runs is ranked (thin samples sink because the rank uses the interval's lower bound); confidence = high/low says how far to trust a row, and include_insufficient=false keeps only high-confidence rows. merge_rank ranks every model with decided PRs by merge rate, including a hive's own agents. Data: each hub's full history (window=all). Unattributed buckets (unknown, router aliases) are never ranked. Models with too few runs are flagged insufficient and hidden unless include_insufficient is true. Reasoning effort: each model row has efforts[] (low/medium/high/xhigh/max/minimal, default, unknown) with per-effort runs and success; by_effort=true returns one row per model x effort instead (effort, key, merge_rate_source = model when the hub split has no closed-PR count), plus effort_cohorts totals. Hub data only, independent of the forge (GitHub, GitLab, Forgejo) the hives target.",
+      "Cross-hub ranking of LLM models from every registered Hive hub's public effective-models data (all contributors): runs, verified-PR yield, maintainer merge rate, success_rate = expected merged PR per run with a 95% interval, rank (by the interval's lower bound; tie_with_above marks overlaps), tier A-D, tokens per run, cost per run and per merged PR at list price (upper bound, no cache discount), and whether the model is on the cost/quality Pareto frontier. Every model with runs is ranked (thin samples sink because the rank uses the interval's lower bound); confidence = high/low says how far to trust a row, and include_insufficient=false keeps only high-confidence rows. merge_rank ranks every model with decided PRs by merge rate, including a hive's own agents. Data: each hub's full history (window=all). Unattributed buckets (unknown, router aliases) are never ranked. Models with too few runs are flagged insufficient and hidden unless include_insufficient is true. Each row is one model + reasoning effort combination (model, effort = low/medium/high/xhigh/max/minimal, default or unknown = not reported, key = model@effort, label); merge_rate_source = model marks a merge rate taken from the model over all efforts because the hub split has no closed-PR count (yield, runs, tokens and cost are the combination's own). Filter with model (substring) and effort. Hub data only, independent of the forge (GitHub, GitLab, Forgejo) the hives target.",
     inputSchema: {
       type: "object",
       properties: {
         sort_by: { type: "string", enum: ["rank", "cost", "success_rate"], default: "rank", description: "rank = best overall first; cost = cheapest per merged PR first (list-price estimate, upper bound); success_rate = highest rate first." },
         include_insufficient: { type: "boolean", default: false, description: "Include models with too few runs to rank." },
-        by_effort: { type: "boolean", default: false, description: "One row per model x reasoning effort instead of one per model." },
-        effort: { type: "string", description: "With by_effort: keep only this effort (low, medium, high, xhigh, max, minimal, default, unknown)." },
+        model: { type: "string", description: "Keep only combinations whose model contains this text (case-insensitive)." },
+        effort: { type: "string", description: "Keep only this effort (low, medium, high, xhigh, max, minimal, default, unknown)." },
         limit: LIMIT_SCHEMA,
       },
       additionalProperties: false,
@@ -357,12 +357,13 @@ const TOOL_DEFS = [
       hubs: { type: "array", items: { type: "object" } },
       total: { type: "integer" },
       models: { type: "array", items: { type: "object" } },
-      effort_cohorts: { type: "array", items: { type: "object" } },
+      unit: { type: ["string", "null"] },
     }, ["total", "models"]),
     run(s, a) {
       const mr = requireSection(s, "model_ranking", "model_ranking");
-      let rows = arr(a.by_effort ? mr.effort_rows : mr.models);
-      if (a.by_effort && a.effort) rows = rows.filter((m) => String(m?.effort || "") === String(a.effort).toLowerCase());
+      let rows = arr(mr.models);
+      if (a.effort) rows = rows.filter((m) => String(m?.effort || "") === String(a.effort).toLowerCase());
+      if (a.model) rows = rows.filter((m) => String(m?.model || "").toLowerCase().includes(String(a.model).toLowerCase()));
       const total = rows.length;
       if (!a.include_insufficient) rows = rows.filter((m) => !m?.insufficient);
       const cmp = {
@@ -384,7 +385,7 @@ const TOOL_DEFS = [
         hubs: arr(mr.hubs).map((h) => pick(h, ["host", "name", "ok", "runs", "models", "effort_split"])),
         total,
         models: rows.slice(0, a.limit),
-        effort_cohorts: arr(mr.effort_cohorts),
+        unit: mr.unit ?? null,
       };
     },
   },

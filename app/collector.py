@@ -3013,20 +3013,22 @@ class Collector:
                     self._prices_at = time.monotonic()
             except Exception:
                 pass
-        models = mrank.rank_models(
+        rollup = mrank.rank_models(
             mrank.aggregate(payloads), self._prices, input_share=input_share, combo_aliases=combo_aliases,
             own_usage=own_usage,
         )
         fallback: dict[str, tuple[int, int]] = {}
-        for m in models:  # key on the effort-free base too (gemini-4-neon-medium -> gemini-4-neon)
+        for m in rollup:  # key on the effort-free base too (gemini-4-neon-medium -> gemini-4-neon)
             for k in {m["model"], mrank.split_effort(m["model"])[0]}:
                 a, b = fallback.get(k, (0, 0))
                 fallback[k] = (a + m["merged_prs"], b + m["closed_unmerged"])
-        effort_rows = mrank.rank_models(
-            mrank.aggregate(effort_payloads, by_effort=True), self._prices, input_share=input_share,
+        # The ranking unit is model + effort. A hub that did not answer the
+        # split still counts, with its rows as "effort not reported".
+        combined_src = {h: effort_payloads.get(h) or p for h, p in payloads.items()}
+        models = mrank.rank_models(
+            mrank.aggregate(combined_src, by_effort=True), self._prices, input_share=input_share,
             combo_aliases=combo_aliases, own_usage=own_usage_effort, merge_fallback=fallback,
         )
-        mrank.effort_breakdown(models, effort_rows)
         ranking = {
             "generated_at": started.isoformat().replace("+00:00", "Z"),
             "method": {**mrank.METHOD, "input_share": input_share or mrank.DEFAULT_INPUT_SHARE,
@@ -3036,10 +3038,10 @@ class Collector:
             "hubs_total": len(hubs),
             "hubs": hubs,
             "windows": ["all"],
-            "models": models[: self.config.model_ranking_max_rows],
+            "unit": "model+effort",
+            "models": models[: self.config.model_ranking_max_rows * 2],
             "effort_hubs": len(effort_payloads),
-            "effort_cohorts": mrank.effort_cohorts(effort_rows),
-            "effort_rows": effort_rows[: self.config.model_ranking_max_rows * 2],
+            "model_rollup": rollup[: self.config.model_ranking_max_rows],
         }
         with self._lock:
             self._ranking = ranking

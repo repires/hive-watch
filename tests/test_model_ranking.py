@@ -211,21 +211,24 @@ class TestEffort(unittest.TestCase):
         self.assertEqual(len(hi["hubs"]), 1)
         self.assertEqual(hi["hubs"][0]["runs"], 40)
 
-    def test_rank_breakdown_and_cohorts(self):
+    def test_combined_rows_rank_model_plus_effort(self):
         rows = mr.rank_models(mr.aggregate(self.payloads(), by_effort=True), mr.build_price_index(PRICES))
         self.assertEqual(rows[0]["key"], "claude-x-1@high")
         self.assertEqual(rows[0]["model"], "claude-x-1")
+        self.assertEqual(rows[0]["label"], "claude-x-1 · high")
         self.assertEqual(rows[0]["provider"], "anthropic")  # price looked up on the base model
-        models = mr.rank_models(mr.aggregate({"h1": {"ranked": [row("claude-x-1", 65, 30, 21, 8)]},
-                                              "h2": {"ranked": [row("gemini-n-medium", 12, 3, 2, 1)]}}))
-        mr.effort_breakdown(models, rows)
-        by = {m["model"]: m for m in models}
-        self.assertEqual([e["effort"] for e in by["claude-x-1"]["efforts"]], ["low", "high"])
-        self.assertEqual([e["effort"] for e in by["gemini-n-medium"]["efforts"]], ["medium"])
-        coh = {c["effort"]: c for c in mr.effort_cohorts(rows)}
-        self.assertEqual(coh["high"]["runs"], 40)
-        self.assertEqual(coh["high"]["models"], 1)
-        self.assertAlmostEqual(coh["high"]["success_rate"], round(25 / 40 * 19 / 23 * 100, 1))
+        self.assertLess(rows[0]["rank"], next(r["rank"] for r in rows if r["key"] == "claude-x-1@low"))
+
+    def test_hub_without_split_counts_as_not_reported(self):
+        # Model-level payload (no group_by echo, no effort field) in the combined source.
+        src = {"old": {"ranked": [row("claude-x-1", 30, 15, 10, 5)]},
+               "new": {"group_by": "model_effort_config", "ranked": [{**row("claude-x-1", 20, 10, 8, 0), "effort": "low"}]}}
+        rows = {r["key"]: r for r in mr.rank_models(mr.aggregate(src, by_effort=True), merge_fallback={"claude-x-1": (18, 5)})}
+        un = rows["claude-x-1@unknown"]
+        self.assertEqual(un["label"], "claude-x-1 · not reported")
+        self.assertEqual(un["merge_rate_source"], "row")  # that hub reported closed PRs
+        self.assertEqual(un["merge_rate"], round(10 / 15 * 100, 1))
+        self.assertEqual(rows["claude-x-1@low"]["merge_rate_source"], "model")
 
     def test_split_without_closed_counts_uses_model_merge_rate(self):
         split = {"h": {"group_by": "model_effort_config", "ranked": [
@@ -242,6 +245,21 @@ class TestEffort(unittest.TestCase):
         none = mr.rank_models(mr.aggregate(split, by_effort=True))
         self.assertEqual(none[0]["merge_rate_source"], "unknown")
         self.assertIsNone(none[0]["merge_rate"])
+
+    def test_cost_per_merged_ignores_agent_prs_and_prefers_hub_cost(self):
+        prices = mr.build_price_index(PRICES)
+        # 4 runs, 2 verified, but 300 merged PRs (a hive's own agents, no runs).
+        agg = mr.aggregate({"h": {"ranked": [row("claude-x-1", 4, 2, 300, 0, tokens=40000, known=4)]}})
+        m = mr.rank_models(agg, prices, input_share=0.5)[0]
+        cpr = 10000 / 1e6 * (0.5 * 4 + 0.5 * 20)
+        self.assertAlmostEqual(m["cost_per_run_usd"], cpr, places=5)
+        self.assertAlmostEqual(m["cost_per_merged_usd"], round(cpr / 0.5, 5), places=5)  # success = 0.5 * 1.0
+        self.assertEqual(m["cost_source"], "list price")
+        hub = mr.aggregate({"h": {"ranked": [row("claude-x-1", 4, 2, 2, 0, tokens=40000, known=4,
+                                                 cost_per_merged_pr_usd={"total": 0.07})]}})
+        m = mr.rank_models(hub, prices, input_share=0.5)[0]
+        self.assertEqual((m["cost_per_merged_usd"], m["cost_source"]), (0.07, "hub"))
+        self.assertIsNotNone(m["list_cost_per_merged_usd"])
 
     def test_own_usage_by_effort(self):
         runs = [{"model": "nvidia/nemo-3", "effort": "high", "input_tokens": 90, "output_tokens": 10}]
