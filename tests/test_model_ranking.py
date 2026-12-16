@@ -179,5 +179,94 @@ class TestGateKpi(unittest.TestCase):
         self.assertNotIn("ci_green_issues", m)
 
 
+class TestEffort(unittest.TestCase):
+    def test_normalize(self):
+        self.assertEqual(mr.normalize_effort("Med"), "medium")
+        self.assertEqual(mr.normalize_effort("x-high"), "xhigh")
+        self.assertEqual(mr.normalize_effort(None), "unknown")
+        self.assertEqual(mr.normalize_effort("auto"), "default")
+        self.assertEqual(mr.normalize_effort("turbo"), "other")
+
+    def test_split_suffix(self):
+        self.assertEqual(mr.split_effort("gemini-4-neon-medium", "unknown"), ("gemini-4-neon", "medium"))
+        self.assertEqual(mr.split_effort("gemini-4-hydrogen-high", "high"), ("gemini-4-hydrogen", "high"))
+        self.assertEqual(mr.split_effort("qwen-max", None), ("qwen-max", "unknown"))
+        self.assertEqual(mr.split_effort("anthropic/claude-opus-5-5", "low"), ("claude-opus-5-5", "low"))
+
+    def payloads(self):
+        return {
+            "h1": {"group_by": "model_effort_config", "ranked": [
+                {**row("claude-x-1", 30, 20, 15, 3), "effort": "high", "configuration": "a"},
+                {**row("claude-x-1", 10, 5, 4, 1), "effort": "high", "configuration": "b"},
+                {**row("claude-x-1", 25, 5, 2, 4), "effort": "low"},
+            ]},
+            "h2": {"ranked": [{**row("gemini-n-medium", 12, 3, 2, 1), "effort": "unknown"}]},
+        }
+
+    def test_aggregate_folds_configs(self):
+        agg = mr.aggregate(self.payloads(), by_effort=True)
+        self.assertEqual(set(agg), {"claude-x-1@high", "claude-x-1@low", "gemini-n@medium"})
+        hi = agg["claude-x-1@high"]
+        self.assertEqual((hi["runs"], hi["merged_prs"], hi["model"], hi["effort"]), (40, 19, "claude-x-1", "high"))
+        self.assertEqual(len(hi["hubs"]), 1)
+        self.assertEqual(hi["hubs"][0]["runs"], 40)
+
+    def test_rank_breakdown_and_cohorts(self):
+        rows = mr.rank_models(mr.aggregate(self.payloads(), by_effort=True), mr.build_price_index(PRICES))
+        self.assertEqual(rows[0]["key"], "claude-x-1@high")
+        self.assertEqual(rows[0]["model"], "claude-x-1")
+        self.assertEqual(rows[0]["provider"], "anthropic")  # price looked up on the base model
+        models = mr.rank_models(mr.aggregate({"h1": {"ranked": [row("claude-x-1", 65, 30, 21, 8)]},
+                                              "h2": {"ranked": [row("gemini-n-medium", 12, 3, 2, 1)]}}))
+        mr.effort_breakdown(models, rows)
+        by = {m["model"]: m for m in models}
+        self.assertEqual([e["effort"] for e in by["claude-x-1"]["efforts"]], ["low", "high"])
+        self.assertEqual([e["effort"] for e in by["gemini-n-medium"]["efforts"]], ["medium"])
+        coh = {c["effort"]: c for c in mr.effort_cohorts(rows)}
+        self.assertEqual(coh["high"]["runs"], 40)
+        self.assertEqual(coh["high"]["models"], 1)
+        self.assertAlmostEqual(coh["high"]["success_rate"], round(25 / 40 * 19 / 23 * 100, 1))
+
+    def test_split_without_closed_counts_uses_model_merge_rate(self):
+        split = {"h": {"group_by": "model_effort_config", "ranked": [
+            {**row("m", 40, 20, 18, 0), "prs": 22, "effort": "high"},
+            {**row("m", 40, 10, 9, 0), "prs": 11, "effort": "low"},
+        ]}}
+        rows = {r["key"]: r for r in mr.rank_models(mr.aggregate(split, by_effort=True), merge_fallback={"m": (30, 10)})}
+        hi = rows["m@high"]
+        self.assertEqual(hi["merge_rate_source"], "model")
+        self.assertEqual(hi["merge_rate"], 75.0)
+        self.assertEqual(hi["success_rate"], 37.5)
+        self.assertIsNone(hi["merge_score"])
+        self.assertGreater(hi["success_rate"], rows["m@low"]["success_rate"])
+        none = mr.rank_models(mr.aggregate(split, by_effort=True))
+        self.assertEqual(none[0]["merge_rate_source"], "unknown")
+        self.assertIsNone(none[0]["merge_rate"])
+
+    def test_own_usage_by_effort(self):
+        runs = [{"model": "nvidia/nemo-3", "effort": "high", "input_tokens": 90, "output_tokens": 10}]
+        self.assertEqual(mr.own_usage_by_model(runs, by_effort=True), {"nemo-3@high": (100.0, 1)})
+
+
+class TestForgeAgnostic(unittest.TestCase):
+    def test_hive_username_independent_of_github(self):
+        import os
+        from unittest import mock
+        from app.config import Config
+        with mock.patch.dict(os.environ, {"HIVE_USERNAME": "someone", "GITHUB_AUTHOR": ""}, clear=False):
+            c = Config.from_env()
+        self.assertEqual(c.hive_username, "someone")
+        self.assertEqual(c.github_author, "")
+        with mock.patch.dict(os.environ, {"GITHUB_AUTHOR": "gh-user"}, clear=False):
+            os.environ.pop("HIVE_USERNAME", None)
+            self.assertEqual(Config.from_env().hive_username, "gh-user")
+
+    def test_ranking_module_has_no_forge_calls(self):
+        import inspect
+        src = inspect.getsource(mr).lower()
+        for needle in ("github", "gitlab", "forgejo", "api.github"):
+            self.assertNotIn(needle, src)
+
+
 if __name__ == "__main__":
     unittest.main()

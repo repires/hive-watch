@@ -107,6 +107,12 @@ function fixture({ withRanking = true } = {}) {
         { model: "9router/beta-small", provider: "p", rank: 1, success_rate: 40, cost_per_verified_usd: null, insufficient: false, tier: "A", pareto: false },
         { model: "9router/gamma-tiny", provider: "p", rank: null, success_rate: null, cost_per_verified_usd: 0.1, insufficient: true, tier: "unranked", pareto: false },
       ],
+      effort_rows: [
+        { model: "alpha-large", effort: "high", key: "alpha-large@high", rank: 1, success_rate: 50, insufficient: false, merge_rate_source: "model" },
+        { model: "alpha-large", effort: "low", key: "alpha-large@low", rank: 2, success_rate: 20, insufficient: false, merge_rate_source: "model" },
+        { model: "beta-small", effort: "unknown", key: "beta-small@unknown", rank: null, success_rate: null, insufficient: true },
+      ],
+      effort_cohorts: [{ effort: "high", runs: 30 }, { effort: "low", runs: 25 }],
     };
   }
   return s;
@@ -482,6 +488,17 @@ describe("tools", () => {
     assert.deepEqual(s.models.map((m) => m.model), ["9router/gamma-tiny", "9router/alpha-large", "9router/beta-small"]);
     s = (await tool("get_model_ranking", { sort_by: "success_rate", include_insufficient: true, limit: 2 })).structuredContent;
     assert.deepEqual(s.models.map((m) => m.model), ["9router/beta-small", "9router/alpha-large"]);
+  });
+
+  test("get_model_ranking by_effort", async () => {
+    let s = (await tool("get_model_ranking", { by_effort: true })).structuredContent;
+    assert.deepEqual(s.models.map((m) => m.key), ["alpha-large@high", "alpha-large@low"]);
+    assert.equal(s.total, 3);
+    assert.deepEqual(s.effort_cohorts.map((c) => c.effort), ["high", "low"]);
+    s = (await tool("get_model_ranking", { by_effort: true, effort: "LOW" })).structuredContent;
+    assert.deepEqual(s.models.map((m) => m.key), ["alpha-large@low"]);
+    s = (await tool("get_model_ranking", {})).structuredContent;
+    assert.equal(s.models[0].model, "9router/beta-small");
   });
 
   test("get_model_ranking without model_ranking -> isError with clear message", async () => {

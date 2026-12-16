@@ -104,6 +104,41 @@ def canonical_model(name: str) -> str:
     return s
 
 
+EFFORT_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
+_EFFORT_ALIASES = {
+    "min": "minimal", "minimum": "minimal", "none": "minimal",
+    "lo": "low", "med": "medium", "mid": "medium", "normal": "medium",
+    "hi": "high", "x-high": "xhigh", "extra-high": "xhigh", "extra_high": "xhigh", "very-high": "xhigh",
+    "maximum": "max", "ultra": "max",
+    "auto": "default", "": "unknown", "null": "unknown", "unspecified": "unknown",
+}
+# Effort baked into a model id (gemini-4-neon-medium). "max" is left out on
+# purpose: qwen-max and friends are model names, not effort levels.
+_EFFORT_SUFFIX = re.compile(r"-(minimal|low|medium|high|xhigh)$")
+
+
+def normalize_effort(effort: Any) -> str:
+    """Map a hub/relay effort value to minimal..max, default, unknown or other."""
+    e = str(effort if effort is not None else "").strip().lower()
+    e = _EFFORT_ALIASES.get(e, e)
+    if e in EFFORT_LEVELS or e in ("default", "unknown"):
+        return e
+    return "other"
+
+
+def split_effort(model: str, effort: Any = None) -> tuple[str, str]:
+    """(canonical base model, effort bucket). A ``-low|-medium|-high|-xhigh``
+    suffix on the id is the effort when the reported one says nothing more."""
+    base = canonical_model(model)
+    eff = normalize_effort(effort)
+    m = _EFFORT_SUFFIX.search(base)
+    if m and len(base) > len(m.group(0)):
+        base = base[: m.start()]
+        if eff in ("unknown", "default", "other"):
+            eff = m.group(1)
+    return base, eff
+
+
 def is_local_model(name: str) -> bool:
     s = str(name or "").lower()
     return any(tag in s for tag in ("gguf", "-q4", "-q5", "-q6", "-q8", "mlx", "awq", "gptq", "ollama"))
@@ -177,18 +212,34 @@ def _num(v: Any) -> float:
         return 0.0
 
 
-def aggregate(hub_payloads: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Sum each model's counters across hubs. ``hub_payloads``: host -> payload."""
+def aggregate(hub_payloads: dict[str, dict[str, Any]], by_effort: bool = False) -> dict[str, dict[str, Any]]:
+    """Sum each model's counters across hubs. ``hub_payloads``: host -> payload.
+
+    ``by_effort``: payloads come from ``group_by=model_effort_config`` and
+    rows are keyed ``model@effort`` (run configurations of one effort fold
+    together)."""
     models: dict[str, dict[str, Any]] = {}
     for host, payload in sorted(hub_payloads.items()):
-        for r in hub_model_rows(payload or {}):
-            key = canonical_model(r["model"])
+        hub_rows = hub_model_rows(payload or {})
+        # The hub's split view does not count closed-unmerged PRs (it only
+        # tallies prs and merged), so a zero there is "not reported".
+        closed_reported = any(_num(r.get("closed_unmerged")) > 0 for r in hub_rows)
+        for r in hub_rows:
+            if by_effort:
+                base, effort = split_effort(r["model"], r.get("effort"))
+                key = f"{base}@{effort}" if base else ""
+            else:
+                base, effort = canonical_model(r["model"]), None
+                key = base
             if not key:
                 continue
             g = models.setdefault(
                 key,
                 {
-                    "model": key,
+                    "model": base,
+                    "effort": effort,
+                    "closed_reported": True,
+                    "closed_missing_hubs": 0,
                     "names": set(),
                     "backends": set(),
                     "hubs": [],
@@ -202,6 +253,9 @@ def aggregate(hub_payloads: dict[str, dict[str, Any]]) -> dict[str, dict[str, An
                     **{f: 0.0 for f in _SUM_FIELDS},
                 },
             )
+            if by_effort and not closed_reported and (_num(r.get("merged_prs")) or _num(r.get("prs"))):
+                g["closed_reported"] = False
+                g["closed_missing_hubs"] += 1
             g["names"].add(str(r["model"]))
             for b in r.get("backends") or ([r.get("backend")] if r.get("backend") else []):
                 g["backends"].add(str(b))
@@ -224,6 +278,14 @@ def aggregate(hub_payloads: dict[str, dict[str, Any]]) -> dict[str, dict[str, An
             if mins is not None and _num(r.get("prs")) > 0:
                 g["claim_minutes_weighted"] += _num(mins) * _num(r.get("prs"))
                 g["claim_minutes_weight"] += _num(r.get("prs"))
+            prev = next((h for h in g["hubs"] if h["host"] == host), None)
+            if prev is not None:
+                prev["runs"] += int(_num(r.get("runs")))
+                prev["merged_prs"] += int(_num(r.get("merged_prs")))
+                rk = r.get("effectiveness_rank")
+                if rk is not None and (prev["rank"] is None or rk < prev["rank"]):
+                    prev["rank"], prev["tier"], prev["bucket"] = rk, r.get("tier"), r["_bucket"]
+                continue
             g["hubs"].append(
                 {
                     "host": host,
@@ -254,6 +316,7 @@ def rank_models(
     min_decided: int = MIN_DECIDED_PRS,
     combo_aliases: Iterable[str] = (),
     own_usage: dict[str, tuple[float, int]] | None = None,
+    merge_fallback: dict[str, tuple[int, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Rank ``agg``. ``own_usage`` maps a canonical model to (tokens, runs)
     from our own relays' runs; it fills tokens per run where no hub row
@@ -264,16 +327,29 @@ def rank_models(
     share = input_share if input_share is not None and 0 < input_share < 1 else DEFAULT_INPUT_SHARE
     out: list[dict[str, Any]] = []
     for key, g in agg.items():
-        pseudo = is_pseudo_model(key, combo_aliases)
+        base = g.get("model") or key
+        effort = g.get("effort")
+        pseudo = is_pseudo_model(base, combo_aliases)
         runs = int(g["runs"])
         merged = int(g["merged_prs"])
         closed = int(g["closed_unmerged"])
         decided = merged + closed
+        merge_source = "row"
+        mk, mc = merged, closed
+        if not g.get("closed_reported", True) and merge_fallback and base in merge_fallback:
+            # Effort row without closed counts: use the model's merge rate
+            # over all efforts (yield stays this effort's own).
+            mk, mc = merge_fallback[base]
+            merge_source = "model"
+        elif not g.get("closed_reported", True):
+            merge_source = "unknown"
         vruns = int(g["verified_pr_runs"])
         y = vruns / runs if runs else None
-        mr = merged / decided if decided else None
+        if merge_source == "unknown":
+            mk = mc = 0
+        mr = mk / (mk + mc) if mk + mc else None
         y_ci = wilson(vruns, runs)
-        mr_ci = wilson(merged, decided) or ((0.0, 1.0) if y_ci else None)
+        mr_ci = wilson(mk, mk + mc) or ((0.0, 1.0) if y_ci else None)
         if y is not None and mr is not None:
             success = y * mr
         elif y == 0:
@@ -284,7 +360,7 @@ def rank_models(
         # Few decided PRs still rank when the interval is already below tier C
         # (hundreds of runs, almost no PRs): "clearly bad" is a result too.
         clearly_low = s_ci is not None and s_ci[1] < TIER_CUTOFFS[-1][1]
-        high = not pseudo and runs >= min_runs and success is not None and (decided >= min_decided or clearly_low)
+        high = not pseudo and runs >= min_runs and success is not None and (mk + mc >= min_decided or clearly_low)
         if pseudo:
             confidence = "unattributed"
         elif high:
@@ -303,7 +379,7 @@ def rank_models(
             tokens_source = "our runs"
 
         local = all(is_local_model(n) for n in g["names"]) if g["names"] else False
-        price = None if local else lookup_price(key, price_index)
+        price = None if local else lookup_price(base, price_index)
         if price is None:
             for n in sorted(g["names"]):
                 price = None if is_local_model(n) else lookup_price(n, price_index)
@@ -329,7 +405,8 @@ def rank_models(
         pct = lambda v: round(v * 100, 1) if v is not None else None  # noqa: E731
         out.append(
             {
-                "model": key,
+                "model": base,
+                **({"effort": effort, "key": key} if effort is not None else {}),
                 "aliases": sorted(g["names"])[:8],
                 "backends": sorted(g["backends"]),
                 "provider": (str(price.get("id")).split("/", 1)[0] if price and price.get("id") else None),
@@ -351,6 +428,7 @@ def rank_models(
                 "yield_rate": pct(y),
                 "yield_ci95": [pct(y_ci[0]), pct(y_ci[1])] if y_ci else None,
                 "merge_rate": pct(mr),
+                **({"merge_rate_source": merge_source} if effort is not None else {}),
                 "merge_ci95": [pct(mr_ci[0]), pct(mr_ci[1])] if mr_ci else None,
                 "first_pass_rate": pct(g["first_pass_merged"] / merged) if merged else None,
                 "success_rate": pct(success),
@@ -359,7 +437,7 @@ def rank_models(
                 "insufficient": insufficient,
                 "confidence": confidence,
                 "unattributed": pseudo,
-                "merge_score": round(mr_ci[0], 4) if decided and mr_ci else None,
+                "merge_score": round(mr_ci[0], 4) if mk + mc and mr_ci and merge_source == "row" else None,
                 "merge_rank": None,
                 "avg_review_rounds": round(g["review_rounds_weighted"] / g["review_rounds_weight"], 2) if g["review_rounds_weight"] else None,
                 "revert_rate_14d": pct(g["reverted_14d"] / g["revert_eligible_14d"]) if g["revert_eligible_14d"] else None,
@@ -424,13 +502,13 @@ def rank_models(
         )
     rest = sorted(
         (m for m in out if m not in ranked),
-        key=lambda m: (m["unattributed"], m["merge_rank"] is None, m["merge_rank"] or 0, -(m["runs"] or 0), m["model"]),
+        key=lambda m: (m["unattributed"], m["merge_rank"] is None, m["merge_rank"] or 0, -(m["runs"] or 0), m.get("key") or m["model"]),
     )
     return ranked + rest
 
 
-def own_usage_by_model(runs: Iterable[dict[str, Any]]) -> dict[str, tuple[float, int]]:
-    """(tokens, runs) per canonical model from our own hub run rows."""
+def own_usage_by_model(runs: Iterable[dict[str, Any]], by_effort: bool = False) -> dict[str, tuple[float, int]]:
+    """(tokens, runs) per canonical model (or ``model@effort``) from our own hub run rows."""
     out: dict[str, list[float]] = {}
     for r in runs or []:
         ex = ((r.get("usage") or {}).get("executor")) or r
@@ -440,10 +518,83 @@ def own_usage_by_model(runs: Iterable[dict[str, Any]]) -> dict[str, tuple[float,
         total = _num(tin) + _num(tout)
         if total <= 0:
             continue
-        acc = out.setdefault(canonical_model(str(r.get("model") or "")), [0.0, 0])
+        if by_effort:
+            b, e = split_effort(str(r.get("model") or ""), r.get("effort"))
+            k = f"{b}@{e}" if b else ""
+        else:
+            k = canonical_model(str(r.get("model") or ""))
+        acc = out.setdefault(k, [0.0, 0])
         acc[0] += total
         acc[1] += 1
     return {k: (v[0], int(v[1])) for k, v in out.items() if k}
+
+
+def effort_breakdown(models: list[dict[str, Any]], effort_rows: list[dict[str, Any]]) -> None:
+    """Attach ``efforts`` (one entry per effort level) to each model row, in place."""
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    for r in effort_rows:
+        by_model.setdefault(r["model"], []).append(r)
+    order = {e: i for i, e in enumerate(EFFORT_LEVELS + ("default", "other", "unknown"))}
+    for m in models:
+        rows = by_model.get(m["model"])
+        if not rows:
+            # The model-only id may still carry an effort suffix.
+            rows = by_model.get(split_effort(m["model"])[0], [])
+            rows = [r for r in rows if r.get("aliases") and set(r["aliases"]) & set(m.get("aliases") or [])] or []
+        m["efforts"] = [
+            {
+                "effort": r["effort"],
+                "runs": r["runs"],
+                "merged_prs": r["merged_prs"],
+                "closed_unmerged": r["closed_unmerged"],
+                "verified_prs": r["verified_prs"],
+                "success_rate": r["success_rate"],
+                "ci95": r["ci95"],
+                "merge_rate": r["merge_rate"],
+                "merge_rate_source": r.get("merge_rate_source"),
+                "confidence": r["confidence"],
+                "rank": r["rank"],
+                "tokens_per_run": r["tokens_per_run"],
+                "cost_per_merged_usd": r["cost_per_merged_usd"],
+            }
+            for r in sorted(rows, key=lambda r: order.get(r["effort"], 99))
+            if r["runs"] or r["merged_prs"] or r["closed_unmerged"]
+        ]
+
+
+def effort_cohorts(effort_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Totals per effort level over every attributed model."""
+    acc: dict[str, dict[str, float]] = {}
+    for r in effort_rows:
+        if r.get("unattributed"):
+            continue
+        a = acc.setdefault(r["effort"], {"runs": 0, "verified_prs": 0, "merged_prs": 0, "closed_unmerged": 0, "models": 0,
+                                         "exp_merged": 0.0, "mr_weight": 0.0, "mr_sum": 0.0})
+        for f in ("runs", "verified_prs", "merged_prs", "closed_unmerged"):
+            a[f] += r[f] or 0
+        a["models"] += 1
+        if r.get("merge_rate") is not None and r["verified_prs"]:
+            a["mr_sum"] += r["merge_rate"] / 100 * r["verified_prs"]
+            a["mr_weight"] += r["verified_prs"]
+    out = []
+    order = {e: i for i, e in enumerate(EFFORT_LEVELS + ("default", "other", "unknown"))}
+    for e, a in sorted(acc.items(), key=lambda kv: order.get(kv[0], 99)):
+        runs, merged, closed, v = int(a["runs"]), int(a["merged_prs"]), int(a["closed_unmerged"]), int(a["verified_prs"])
+        y_ci = wilson(v, runs)
+        y = v / runs if runs else None
+        # Merge rate weighted by each row's verified PRs (rows fall back to
+        # their model's merge rate where the hub split has no closed count).
+        mr = a["mr_sum"] / a["mr_weight"] if a["mr_weight"] else None
+        succ = y * mr if y is not None and mr is not None else (0.0 if y == 0 else None)
+        ci = (y_ci[0] * mr, y_ci[1] * mr) if y_ci and mr is not None else None
+        pct = lambda x: round(x * 100, 1) if x is not None else None  # noqa: E731
+        out.append({
+            "effort": e, "models": int(a["models"]), "runs": runs, "verified_prs": v,
+            "merged_prs": merged, "closed_unmerged": closed,
+            "yield_rate": pct(y), "merge_rate": pct(mr), "success_rate": pct(succ),
+            "ci95": [pct(ci[0]), pct(ci[1])] if ci else None,
+        })
+    return out
 
 
 def measured_input_share(runs: Iterable[dict[str, Any]]) -> float | None:
@@ -474,5 +625,6 @@ METHOD = {
     "cost_per_merged": "cost per run x runs / merged PRs",
     "pareto": "no other ranked model has both higher-or-equal success and lower-or-equal cost per merged PR",
     "unattributed": "hub buckets with no resolvable model (unknown, router-alias-unresolved, combo aliases such as hive-free) are listed but never ranked",
+    "effort": "second pass with group_by=model_effort_config: rows keyed model@effort. Hub split rows carry no closed-unmerged count, so an effort row's merge rate is its model's merge rate over all efforts (merge_rate_source=model) and yield is the effort's own; cohort ci95 covers yield only (low, medium, high, xhigh, max, minimal; default = harness default; unknown = not reported). An effort suffix on the model id (gemini-4-neon-medium) is the effort. Ranked on their own with the same rules; efforts[] on each model row summarises them",
     "inspiration": "akitaonrails.com LLM benchmark v4 (tiers, ties within noise) and v5 (cost per competent run, Pareto frontier)",
 }

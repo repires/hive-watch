@@ -47,6 +47,9 @@ class Config:
 
     hive_registry_url: str = "https://hive.hivecommons.dev/api/registry"
     github_author: str = ""
+    # Contributor name on the hubs (/api/contribute/runs?username=). The hub
+    # account is not a GitHub login on every forge; defaults to GITHUB_AUTHOR.
+    hive_username: str = ""
     github_token: str = ""
     github_pr_limit: int = 100
 
@@ -90,6 +93,7 @@ class Config:
                 "HIVE_REGISTRY_URL", "https://hive.hivecommons.dev/api/registry"
             ),
             github_author=os.environ.get("GITHUB_AUTHOR", "").strip(),
+            hive_username=(os.environ.get("HIVE_USERNAME") or os.environ.get("GITHUB_AUTHOR") or "").strip(),
             github_token=os.environ.get("GITHUB_TOKEN", "").strip(),
             github_pr_limit=_env_int("GITHUB_PR_LIMIT", 100, minimum=1),
             require_cf_access=_env_bool("REQUIRE_CF_ACCESS", False),

@@ -2189,7 +2189,7 @@
     methodEl.appendChild(el("p", { class: "meta-text" }, `Input share ${method.input_share} (${method.input_share_source || "default"}); ${method.prices_known || 0} list prices from ${method.price_list || "—"}. Testbed and offline-benchmark results for our own models are on the Effectiveness tab (different instruments, not comparable with this table).`));
   }
 
-  const rankingView = { sort: "rank", highOnly: false };
+  const rankingView = { sort: "rank", highOnly: false, byEffort: false };
 
   function renderModelRanking(snap) {
     const slot = document.getElementById("ranking-table-slot");
@@ -2204,6 +2204,8 @@
       };
       const allBox = el("input", { type: "checkbox", id: "ranking-all" });
       allBox.addEventListener("change", () => { rankingView.highOnly = allBox.checked; renderModelRanking(state.snapshot); });
+      const effBox = el("input", { type: "checkbox", id: "ranking-effort" });
+      effBox.addEventListener("change", () => { rankingView.byEffort = effBox.checked; renderModelRanking(state.snapshot); });
       card = el("section", { class: "card", id: "ranking-card", "aria-labelledby": "h-ranking" },
         el("div", { class: "card-header" },
           el("div", { class: "card-title-group" },
@@ -2211,7 +2213,8 @@
             el("span", { class: "meta-text", id: "ranking-meta" }, "")),
           el("div", { class: "card-actions", role: "group", "aria-label": "Sort ranking", style: "display:flex;gap:8px;flex-wrap:wrap;align-items:center" },
             sortBtn("rank", "Most effective"), sortBtn("merge", "Best PR quality"), sortBtn("cost", "Most cost-effective"),
-            el("label", { for: "ranking-all", class: "meta-text" }, allBox, " high confidence only"))),
+            el("label", { for: "ranking-all", class: "meta-text" }, allBox, " high confidence only"),
+            el("label", { for: "ranking-effort", class: "meta-text" }, effBox, " one row per effort"))),
         el("div", { id: "ranking-body" }));
       slot.appendChild(card);
     }
@@ -2230,7 +2233,8 @@
     const pct = (v) => (v === null || v === undefined ? "—" : `${v}%`);
     const ci = (c) => (c ? `${c[0]}–${c[1]}%` : "—");
     const kfmt = (n) => (n === null || n === undefined ? "—" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
-    let rows = (mr.models || []).slice();
+    const effortMode = rankingView.byEffort && (mr.effort_rows || []).length > 0;
+    let rows = (effortMode ? mr.effort_rows : mr.models || []).slice();
     if (rankingView.highOnly) rows = rows.filter((m) => m.confidence === "high");
     const nil = (v) => v === null || v === undefined;
     if (rankingView.sort === "cost") {
@@ -2238,21 +2242,35 @@
     } else if (rankingView.sort === "merge") {
       rows.sort((a, b) => (a.merge_rank ?? 1e9) - (b.merge_rank ?? 1e9) || (a.rank ?? 1e9) - (b.rank ?? 1e9));
     }
-    const counts = (mr.models || []).reduce((acc, m) => { acc[m.confidence || "low"] = (acc[m.confidence || "low"] || 0) + 1; return acc; }, {});
-    body.appendChild(el("p", { class: "meta-text" }, `${(mr.models || []).length} models: ${counts.high || 0} high confidence, ${counts.low || 0} low, ${counts.unattributed || 0} unattributed buckets${counts.none ? `, ${counts.none} without data` : ""}. Every model with runs gets a rank; thin samples sink because the rank uses the interval's lower bound.`));
+    const counts = (effortMode ? mr.effort_rows : mr.models || []).reduce((acc, m) => { acc[m.confidence || "low"] = (acc[m.confidence || "low"] || 0) + 1; return acc; }, {});
+    body.appendChild(el("p", { class: "meta-text" }, `${(effortMode ? mr.effort_rows : mr.models || []).length} ${effortMode ? "model × effort rows" : "models"}: ${counts.high || 0} high confidence, ${counts.low || 0} low, ${counts.unattributed || 0} unattributed buckets${counts.none ? `, ${counts.none} without data` : ""}. Every model with runs gets a rank; thin samples sink because the rank uses the interval's lower bound.`));
     if (!rows.length) { body.appendChild(el("p", { class: "meta-text" }, "No model has enough runs yet.")); return; }
     const tierPill = (m) => m.unattributed ? el("span", { class: "pill pill-muted" }, "unattributed")
       : m.confidence !== "high" ? el("span", { class: "pill pill-muted", title: "fewer than 20 runs or 10 decided PRs" }, "low data")
       : el("span", { class: `pill mono ${m.tier === "A" ? "pill-green" : m.tier === "D" ? "pill-red" : ""}` }, m.tier);
     const priceTitle = (m) => m.price_source ? `${m.price_source}${m.price_in_per_mtok !== null ? ` · in $${m.price_in_per_mtok}/Mtok, out $${m.price_out_per_mtok}/Mtok` : ""}${m.free_route ? " · a :free route exists" : ""}` : "no list price found";
-    const heads = ["#", "Tier", "Model", "Hubs", "Runs", "Merged PRs", "Verified PR / run", "Merge rate", "PR quality #", "Merged PR / run", "95% interval", "Tokens / run", "$ / merged PR", "Pareto"];
+    const EFF_SHORT = { minimal: "min", low: "low", medium: "med", high: "high", xhigh: "xhigh", max: "max", default: "default", other: "other", unknown: "?" };
+    const effortCell = (m) => {
+      if (effortMode) {
+        const src = m.merge_rate_source === "model" ? " · merge rate is the model's over all efforts (the hub split has no closed-PR count)" : "";
+        return el("td", { class: "mono", title: `effort ${m.effort}${src}` }, m.effort === "unknown" ? "not reported" : m.effort);
+      }
+      const effs = (m.efforts || []).filter((e) => e.runs > 0);
+      if (!effs.length) return el("td", { class: "meta-text" }, "—");
+      const known = effs.filter((e) => e.effort !== "unknown");
+      const shown = (known.length ? known : effs).slice(0, 4);
+      return el("td", { class: "mono", style: "white-space:nowrap", title: effs.map((e) => `${e.effort}: ${e.runs} runs, ${e.success_rate ?? "—"}% merged PR / run${e.ci95 ? ` (${e.ci95[0]}–${e.ci95[1]}%)` : ""}, ${e.confidence}`).join("\n") },
+        shown.map((e) => `${EFF_SHORT[e.effort] || e.effort} ${e.success_rate ?? "—"}${e.success_rate !== null && e.success_rate !== undefined ? "%" : ""} (${e.runs})`).join(" · ") + (effs.length > shown.length ? " …" : ""));
+    };
+    const heads = ["#", "Tier", "Model", "Effort", "Hubs", "Runs", "Merged PRs", "Verified PR / run", "Merge rate", "PR quality #", "Merged PR / run", "95% interval", "Tokens / run", "$ / merged PR", "Pareto"];
     body.appendChild(el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-label": "Model ranking across hubs" },
       el("table", { class: "data-table" },
-        el("thead", {}, el("tr", {}, ...heads.map((h, i) => el("th", { scope: "col", class: i >= 3 && i <= 12 && i !== 10 ? "num" : "" }, h)))),
+        el("thead", {}, el("tr", {}, ...heads.map((h, i) => el("th", { scope: "col", class: i >= 4 && i <= 13 && i !== 11 ? "num" : "" }, h)))),
         el("tbody", {}, ...rows.map((m) => el("tr", { class: m.confidence === "high" ? "" : "row-low-confidence" },
           el("td", { class: "mono" }, m.rank ? `${m.tie_with_above ? "≈" : ""}${m.rank}` : "—"),
           el("td", {}, tierPill(m)),
           el("td", { class: "mono", style: "white-space:nowrap", title: (m.aliases || []).join(", ") }, m.model, ourModels(snap).has(m.model) ? el("span", { class: "pill pill-sky", style: "margin-left:6px", title: "a model our relays declare" }, "ours") : ""),
+          effortCell(m),
           el("td", { class: "num mono", title: (m.hub_ranks || []).map((h) => `${h.host}: ${h.rank ? "#" + h.rank : h.bucket}`).join("\n") }, String(m.hubs)),
           el("td", { class: "num mono" }, String(m.runs)),
           el("td", { class: "num mono" }, String(m.merged_prs)),
@@ -2264,7 +2282,24 @@
           el("td", { class: "num mono", title: m.tokens_source ? `${m.usage_known_runs} runs reported usage (${m.tokens_source})` : "no run of this model reported tokens (only omp runs do)" }, kfmt(m.tokens_per_run), m.tokens_source === "our runs" ? el("span", { class: "meta-text" }, " ours") : ""),
           el("td", { class: "num mono", title: priceTitle(m) + (m.hub_cost_per_merged_usd !== null && m.hub_cost_per_merged_usd !== undefined ? ` · hub-reported ${usd(m.hub_cost_per_merged_usd)}` : "") }, m.price_source === "local" ? "local" : usd(m.cost_per_merged_usd)),
           el("td", {}, m.pareto ? el("span", { class: "pill pill-green" }, "frontier") : "")))))));
-    body.appendChild(el("p", { class: "meta-text" }, "Merged PR / run = (runs with a verified PR ÷ runs) × (merged ÷ merged + closed unmerged), summed over every hub's public effective-models ranking (all contributors, each hub's full history). Every model with runs is ranked by the lower bound of its 95% interval, so thin samples sink on their own; tiers and the frontier use high-confidence rows only (20+ runs, 10+ decided PRs). PR quality # ranks every model with decided PRs by merge rate, including a hive's own agents that have no contributor runs; ≈ marks a rank whose interval overlaps the row above (a tie within noise). Tiers: A ≥ 45%, B ≥ 30%, C ≥ 15%, D below. $ / merged PR = tokens per run × list price (input share measured from our runs, no cache discount, so an upper bound) × runs ÷ merged PRs; hover for the price source and any hub-reported cost. Frontier = no other model is both at least as effective and at least as cheap. Quality, cost and speed stay separate columns, as in akitaonrails.com's LLM benchmarks v4/v5."));
+    body.appendChild(el("p", { class: "meta-text" }, "Merged PR / run = (runs with a verified PR ÷ runs) × (merged ÷ merged + closed unmerged), summed over every hub's public effective-models ranking (all contributors, each hub's full history). Every model with runs is ranked by the lower bound of its 95% interval, so thin samples sink on their own; tiers and the frontier use high-confidence rows only (20+ runs, 10+ decided PRs). PR quality # ranks every model with decided PRs by merge rate, including a hive's own agents that have no contributor runs; ≈ marks a rank whose interval overlaps the row above (a tie within noise). Tiers: A ≥ 45%, B ≥ 30%, C ≥ 15%, D below. $ / merged PR = tokens per run × list price (input share measured from our runs, no cache discount, so an upper bound) × runs ÷ merged PRs; hover for the price source and any hub-reported cost. Frontier = no other model is both at least as effective and at least as cheap. Quality, cost and speed stay separate columns, as in akitaonrails.com's LLM benchmarks v4/v5. Effort comes from each hub's model × effort split (" + (mr.effort_hubs ?? 0) + " hubs); an effort suffix in the model id (gemini-4-neon-medium) counts as the effort. Hubs' split view has no closed-PR count, so an effort row's merge rate is its model's over all efforts; its verified PR / run is its own."));
+    const coh = mr.effort_cohorts || [];
+    if (coh.length) {
+      const ch = ["Effort", "Models", "Runs", "Verified PR / run", "Merge rate", "Merged PR / run", "95% interval (yield)"];
+      body.appendChild(el("h3", { id: "h-effort-cohorts", style: "margin-top:16px" }, "By reasoning effort, all models"));
+      body.appendChild(el("div", { class: "table-wrapper", tabindex: "0", role: "region", "aria-labelledby": "h-effort-cohorts" },
+        el("table", { class: "data-table" },
+          el("thead", {}, el("tr", {}, ...ch.map((h, i) => el("th", { scope: "col", class: i >= 1 && i <= 5 ? "num" : "" }, h)))),
+          el("tbody", {}, ...coh.map((c) => el("tr", { class: c.runs >= 20 ? "" : "row-low-confidence" },
+            el("td", { class: "mono" }, c.effort === "unknown" ? "not reported" : c.effort),
+            el("td", { class: "num mono" }, String(c.models)),
+            el("td", { class: "num mono" }, String(c.runs)),
+            el("td", { class: "num mono" }, pct(c.yield_rate)),
+            el("td", { class: "num mono", title: "weighted by verified PRs; each row uses its model's merge rate" }, pct(c.merge_rate)),
+            el("td", { class: "num mono" }, pct(c.success_rate)),
+            el("td", { class: "mono" }, ci(c.ci95))))))));
+      body.appendChild(el("p", { class: "meta-text" }, "Cohorts mix different models, so a gap between efforts here is partly which models run at that effort. Compare one model's efforts in the Effort column (hover for counts) or with “one row per effort”."));
+    }
   }
 
   function renderAll() {

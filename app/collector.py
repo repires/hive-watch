@@ -2679,11 +2679,11 @@ class Collector:
         failures degrade to partial coverage, never block the snapshot.
         Only allowlisted fields are kept.
         """
-        if not self.config.github_author or not hub_urls:
+        author = self.config.hive_username or self.config.github_author
+        if not author or not hub_urls:
             return self._hub_runs or []
         if self._hub_runs is not None and self._hub_runs_next_attempt_at > time.monotonic():
             return self._hub_runs
-        author = self.config.github_author
         query = urllib.parse.urlencode({"username": author, "days": 8, "limit": HUB_RUNS_LIMIT})
 
         def fetch_one(url: str) -> tuple[list[dict[str, Any]], str | None]:
@@ -2959,26 +2959,38 @@ class Collector:
     def _refresh_model_ranking(
         self, hosts: list[str], combo_aliases: list[str], input_share: float | None,
         own_usage: dict[str, tuple[float, int]] | None = None,
+        own_usage_effort: dict[str, tuple[float, int]] | None = None,
     ) -> None:
-        def fetch(host: str) -> tuple[str, Any]:
+        def get(host: str, extra: str = "") -> Any:
             req = urllib.request.Request(
-                f"https://{host}/api/contribute/effective-models?window=all",
+                f"https://{host}/api/contribute/effective-models?window=all{extra}",
                 headers={"User-Agent": "hive-watch/1.0", "Accept": "application/json"},
             )
             try:
                 with urllib.request.urlopen(req, timeout=self.config.model_ranking_timeout) as r:
-                    return host, json.load(r)
+                    return json.load(r)
             except Exception as exc:
-                return host, exc
+                return exc
+
+        def fetch(host: str) -> tuple[str, Any, Any]:
+            res = get(host)
+            # Effort split: one row per model x effort x run configuration.
+            split = get(host, "&group_by=model_effort_config") if isinstance(res, dict) else None
+            if isinstance(split, dict) and split.get("group_by") != "model_effort_config":
+                split = None  # older hub ignored the parameter
+            return host, res, split
 
         started = dt.datetime.now(dt.timezone.utc)
         payloads: dict[str, dict[str, Any]] = {}
+        effort_payloads: dict[str, dict[str, Any]] = {}
         hubs: list[dict[str, Any]] = []
         with ThreadPoolExecutor(max_workers=8) as pool:
-            for host, res in pool.map(fetch, hosts):
+            for host, res, split in pool.map(fetch, hosts):
                 ok = isinstance(res, dict)
                 if ok:
                     payloads[host] = res
+                if isinstance(split, dict):
+                    effort_payloads[host] = split
                 rows = mrank.hub_model_rows(res) if ok else []
                 hubs.append({
                     "host": host,
@@ -2989,6 +3001,7 @@ class Collector:
                     "runs": int(sum(float(r.get("runs") or 0) for r in rows)),
                     "window": res.get("window") if ok else None,
                     "runs_since": ((res.get("coverage") or {}).get("runs_since")) if ok else None,
+                    "effort_split": isinstance(split, dict),
                 })
         if time.monotonic() - self._prices_at > 86400 or not self._prices:
             try:
@@ -3004,6 +3017,16 @@ class Collector:
             mrank.aggregate(payloads), self._prices, input_share=input_share, combo_aliases=combo_aliases,
             own_usage=own_usage,
         )
+        fallback: dict[str, tuple[int, int]] = {}
+        for m in models:  # key on the effort-free base too (gemini-4-neon-medium -> gemini-4-neon)
+            for k in {m["model"], mrank.split_effort(m["model"])[0]}:
+                a, b = fallback.get(k, (0, 0))
+                fallback[k] = (a + m["merged_prs"], b + m["closed_unmerged"])
+        effort_rows = mrank.rank_models(
+            mrank.aggregate(effort_payloads, by_effort=True), self._prices, input_share=input_share,
+            combo_aliases=combo_aliases, own_usage=own_usage_effort, merge_fallback=fallback,
+        )
+        mrank.effort_breakdown(models, effort_rows)
         ranking = {
             "generated_at": started.isoformat().replace("+00:00", "Z"),
             "method": {**mrank.METHOD, "input_share": input_share or mrank.DEFAULT_INPUT_SHARE,
@@ -3014,6 +3037,9 @@ class Collector:
             "hubs": hubs,
             "windows": ["all"],
             "models": models[: self.config.model_ranking_max_rows],
+            "effort_hubs": len(effort_payloads),
+            "effort_cohorts": mrank.effort_cohorts(effort_rows),
+            "effort_rows": effort_rows[: self.config.model_ranking_max_rows * 2],
         }
         with self._lock:
             self._ranking = ranking
@@ -3030,7 +3056,8 @@ class Collector:
             share = mrank.measured_input_share(hub_runs)
             aliases = [self.config.ninerouter_combo] if self.config.ninerouter_combo else []
             self._ranking_thread = threading.Thread(
-                target=self._refresh_model_ranking, args=(hosts, aliases, share, mrank.own_usage_by_model(hub_runs)),
+                target=self._refresh_model_ranking, args=(hosts, aliases, share, mrank.own_usage_by_model(hub_runs),
+                      mrank.own_usage_by_model(hub_runs, by_effort=True)),
                 name="model-ranking", daemon=True
             )
             self._ranking_thread.start()
@@ -3463,7 +3490,7 @@ class Collector:
                 "ninerouter_gateway": "ok" if ninerouter.get("healthy") else "down",
                 "hub_runs": (
                     "skipped"
-                    if not self.config.github_author or not hub_urls
+                    if not (self.config.hive_username or self.config.github_author) or not hub_urls
                     else "ok"
                     if self._hub_runs_total and self._hub_runs_ok == self._hub_runs_total
                     else "partial"
