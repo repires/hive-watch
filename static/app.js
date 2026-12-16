@@ -2348,10 +2348,10 @@
     });
     pts.forEach((m, i) => {
       const x = lx(m.speed.minutes_per_verified_pr), y = ly(m.success_rate), onF = front.has(m.key || m.model);
-      const name = `${i + 1} ` + (rlabel(m).length > 30 ? rlabel(m).slice(0, 29) + "…" : rlabel(m));
+      const name = rlabel(m).length > 30 ? rlabel(m).slice(0, 29) + "…" : rlabel(m);
       // Label = number + name, then the score and a tier pill coloured like the ranking table.
       const tp = tierPillStyle(m), score = `${m.success_rate}%`;
-      const w = (name.length + 1) * (onF ? 7.2 : 6.6) + score.length * 7.4 + tp.text.length * 6.6 + 22, gap = (onF ? 10 : 8.5) + 4;
+      const w = 18 + (name.length + 1) * (onF ? 7.2 : 6.6) + score.length * 7.4 + tp.text.length * 6.6 + 22, gap = (onF ? 10 : 8.5) + 4;
       for (const [dx, dy] of [[gap, 4], [-gap - w, 4], [gap, -10], [gap, 18], [-gap - w, -10], [-gap - w, 18], [gap, -24], [gap, 32], [-gap - w, -24], [-gap - w, 32], [-w / 2, -16], [-w / 2, 26], [gap, -38], [gap, 46], [-gap - w, -38], [-gap - w, 46], [-w / 2, -32], [-w / 2, 42], [gap + 20, -52], [-gap - w - 20, -52], [gap + 20, 60], [-gap - w - 20, 60]]) {
         const bx = { x0: x + dx, x1: x + dx + w, y0: y + dy - 11, y1: y + dy + 4 };
         if (!fits(bx)) continue;
@@ -2360,7 +2360,11 @@
           const lxp = dx > 0 ? x + dx - 2 : dx < -w / 2 - 1 ? x + dx + w + 2 : x, lyp = dy > 0 ? y + dy - 11 : y + dy + 3;
           svg.insertBefore(svgEl("line", { x1: x, y1: y, x2: lxp, y2: lyp, stroke: "var(--text-secondary)", "stroke-width": "1", opacity: "0.6" }), svg.firstChild.nextSibling);
         }
-        const t = svgEl("text", { x: x + dx, y: y + dy, fill: "currentColor", "font-size": "11", "font-weight": onF ? "600" : "400" }, name);
+        // Circled number badge, same as the point, so a label away from its dot still matches it.
+        const adjacent = dy === 4 && dx > 0, bcx = x + dx + 7, bcy = y + dy - 4;  // right beside its dot: the dot is the badge
+        if (!adjacent) svg.appendChild(svgEl("circle", { cx: bcx, cy: bcy, r: "7.5", fill: tp.fg, stroke: onF ? "currentColor" : "none", "stroke-width": "1.5" }));
+        if (!adjacent) svg.appendChild(svgEl("text", { x: bcx, y: bcy + 3.5, "text-anchor": "middle", fill: "#fff", stroke: "rgba(0,0,0,0.85)", "stroke-width": "2.5", "paint-order": "stroke", "font-size": "9.5", "font-weight": "700", "pointer-events": "none" }, String(i + 1)));
+        const t = svgEl("text", { x: x + dx + (adjacent ? 0 : 18), y: y + dy, fill: "currentColor", "font-size": "11", "font-weight": onF ? "600" : "400" }, name);
         t.appendChild(svgEl("tspan", { dx: "6", "font-weight": "700", "font-family": "var(--font-mono, monospace)" }, score));
         svg.appendChild(t);
         pills.push([t, tp]);
@@ -2396,7 +2400,7 @@
           el("td", { class: "num mono" }, m.speed.verified_prs_per_agent_hour != null ? m.speed.verified_prs_per_agent_hour.toFixed(2) : "—"),
           el("td", { class: "num mono" }, String(m.speed.timed_runs)),
           el("td", { class: "num" }, front.has(m.key || m.model) ? el("span", { class: "pill pill-sky" }, "frontier") : "")))))));
-    box.appendChild(el("p", { class: "meta-text" }, `Accuracy and speed are separate knobs, so neither is folded into the other. Speed = every timed agent-minute, failed runs included, divided by verified PRs, so a model that fails fast does not look fast. Each point is a high-confidence combination with 10+ timed runs and at least one verified PR; colour = tier; each label shows the score (merged PR per run) and tier pill as in the ranking table; number = row in the table below (1 = highest score); hover a point for its values; ringed in blue = a model our relays declare; dashed line = frontier (no other point is both at least as accurate and at least as fast). Durations come from the hubs' run feed (all contributors) kept in the collector's run history${rankingView.hub || rankingView.repo ? "; with a filter, accuracy is the slice's and speed the slice's" : ""}. For an operator's choice, not an automatic switch.`));
+    box.appendChild(el("p", { class: "meta-text" }, `Accuracy and speed are separate knobs, so neither is folded into the other. Speed = every timed agent-minute, failed runs included, divided by verified PRs, so a model that fails fast does not look fast. Each point is a high-confidence combination with 10+ timed runs and at least one verified PR; colour = tier; each label shows the score (merged PR per run) and tier pill as in the ranking table; number = row in the table below (1 = highest score), repeated in a circle on labels set away from their point; hover a point for its values; ringed in blue = a model our relays declare; dashed line = frontier (no other point is both at least as accurate and at least as fast). Durations come from the hubs' run feed (all contributors) kept in the collector's run history${rankingView.hub || rankingView.repo ? "; with a filter, accuracy is the slice's and speed the slice's" : ""}. For an operator's choice, not an automatic switch.`));
   }
 
   function renderRankingCompare(snap) {
