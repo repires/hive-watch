@@ -3072,7 +3072,9 @@ class Collector:
                     "runs_since": ((res.get("coverage") or {}).get("runs_since")) if ok else None,
                     "effort_split": isinstance(split, dict),
                 })
-        if time.monotonic() - self._prices_at > 86400 or not self._prices:
+        # Hourly: free routes get retired without notice (muse-ember-1.1:free on
+        # 2026-12-16), and a day-old list keeps showing a paid model as free-only.
+        if time.monotonic() - self._prices_at > 3600 or not self._prices:
             try:
                 with urllib.request.urlopen(
                     urllib.request.Request(self.config.price_list_url, headers={"User-Agent": "hive-watch/1.0"}),
